@@ -333,6 +333,31 @@
   .hbar { display: inline-block; height: 8px; margin-right: 7px; vertical-align: middle; background: var(--series); border-radius: 0 4px 4px 0; }
   .spark { display: inline-block; vertical-align: middle; margin-right: 6px; }
   .note { color: var(--dimmer); font-size: 11.5px; max-width: 100ch; margin: 12px 0 0; line-height: 1.6; }
+
+  .colpick { position: relative; display: inline-block; margin: 0 0 8px; font-size: 11.5px; }
+  .colpick summary { cursor: pointer; color: #9ec5e0; list-style: none; user-select: none; }
+  .colpick summary::-webkit-details-marker { display: none; }
+  .colpick summary::after { content: ' \25BE'; color: var(--dim); }
+  .colpick summary:hover { text-decoration: underline; }
+  .colpick-panel {
+    position: absolute;
+    z-index: 30;
+    top: 22px;
+    left: 0;
+    min-width: 360px;
+    columns: 2;
+    column-gap: 22px;
+    padding: 10px 14px;
+    background: var(--panel-2);
+    border: 1px solid #2e3843;
+    border-radius: 6px;
+    box-shadow: 0 6px 18px rgba(0,0,0,.45);
+  }
+  .colpick-panel label { display: flex; align-items: center; gap: 7px; padding: 3px 0; white-space: nowrap; break-inside: avoid; color: var(--text); cursor: pointer; }
+  .colpick-panel input { accent-color: #4c9ffe; margin: 0; }
+  .colpick-panel .actions { column-span: all; border-top: 1px solid var(--line); margin-top: 6px; padding-top: 8px; }
+  .colpick-panel button { background: none; border: 0; color: #9ec5e0; font: inherit; padding: 0; cursor: pointer; }
+  .colpick-panel button:hover { text-decoration: underline; }
   .note b { color: var(--dim); font-weight: 500; }
   a.teamlink { color: #9ec5e0; text-decoration: none; }
   a.teamlink:hover { text-decoration: underline; }
@@ -972,13 +997,14 @@ const WORK_EVENTS = [];
 })();
 
 /* ---------- how long things take ----------
-   Two clocks, both with weekends left out:
-   - Active to PR: a story or bug's first move into an in-development state
-     (Committed, In Progress...) until it first reaches a review state
-     (stats.reviewStates). Credited to whoever had it when it reached review.
+   Two clocks, both with weekends left out, built to compare teams whose
+   boards work differently:
+   - Active to PR: a story or bug's first move into any state Azure DevOps
+     files under "In Progress" (Committed, Active, Doing... whatever the
+     process calls it) until the first pull request linked to it is opened.
+     Credited to the PR's author. Counts if the PR opened inside the window.
    - Time to merge: a PR's opening to its completion, credited to its author.
-   Each counts if it finished inside the stats window. */
-const REVIEW = new Set(((STATS && STATS.reviewStates) || []).map(s => s.toLowerCase()));
+     Counts if it completed inside the window. */
 const CATEGORY_OF = new Map(((STATS && STATS.states) || []).map(s => [s.n.toLowerCase(), s.g]));
 function categoryOf(state) {
   const name = (state || '').toLowerCase();
@@ -989,10 +1015,7 @@ function categoryOf(state) {
   if (['new', 'proposed', 'to do', 'approved', 'design'].includes(name)) return 'Proposed';
   return 'InProgress';
 }
-const isActiveState = state => {
-  const name = (state || '').toLowerCase();
-  return categoryOf(state) === 'InProgress' && !HANDED_OFF.has(name) && !REVIEW.has(name);
-};
+const isActiveState = state => categoryOf(state) === 'InProgress' && !HANDED_OFF.has((state || '').toLowerCase());
 
 // Snoop sends local times with no zone; reading them as UTC keeps the weekend maths in local days.
 const parseStamp = s => s ? new Date(s + ':00Z') : null;
@@ -1007,44 +1030,62 @@ function businessMs(from, to) {
   return total;
 }
 
-function activeToReview(item) {
+/* How a story or bug's active-to-PR clock came out:
+   timed  - started, then a linked PR was opened
+   late   - a linked PR was opened before the card left the backlog
+   nolink - development finished with no linked PR to stop the clock
+   null   - not relevant: never started, still in development, or outside the window */
+function activeToPr(item) {
   if (item.k === 'task' || !item.h) return null;
-  let start = null;
-  for (const [state, at, who] of item.h) {
-    const name = (state || '').toLowerCase();
-    if (REVIEW.has(name)) {
-      if (!start) continue;
-      return { ms: businessMs(start, parseStamp(at)), day: at.slice(0, 10), p: who >= 0 ? who : item.p };
-    }
-    // Sent back to the backlog before anyone reviewed it: start again.
+  const pr = item.lp ? { at: parseStamp(item.lp[0]), day: item.lp[0].slice(0, 10), p: item.lp[1] } : null;
+  let start = null, started = false;
+  for (const [state, at] of item.h) {
+    const when = parseStamp(at);
+    if (pr && when > pr.at) break;
+    // Sent back to the backlog before the PR: start again.
     if (categoryOf(state) === 'Proposed') start = null;
-    else if (!start && isActiveState(state)) start = parseStamp(at);
+    else if (!start && isActiveState(state)) { start = when; started = true; }
   }
-  return null;
+  if (!started && !pr) started = item.h.some(([state]) => isActiveState(state));
+  const credit = pr && pr.p >= 0 ? pr.p : item.p;
+  if (pr) {
+    if (pr.day < STATS.from) return null;
+    return start
+      ? { status: 'timed', ms: businessMs(start, pr.at), p: credit }
+      : { status: 'late', p: credit };
+  }
+  const finished = phaseOf(item) === 'handoff' || phaseOf(item) === 'done';
+  return started && finished ? { status: 'nolink', p: item.p } : null;
 }
 
 if (STATS) {
-  for (const item of STATS.items) {
-    const cycle = activeToReview(item);
-    item.cy = cycle && cycle.day >= STATS.from ? cycle : null;
-  }
+  for (const item of STATS.items) item.cy = activeToPr(item);
   for (const pr of STATS.prs) {
     pr.mt = pr.s === 'completed' && pr.ct && pr.xt && pr.x >= STATS.from
       ? businessMs(parseStamp(pr.ct), parseStamp(pr.xt)) : null;
   }
 }
 
+/* Average, median and 85th percentile: the average is pulled about by one
+   item stuck for weeks, the median isn't, and the 85th percentile says how
+   long the slow ones take. */
 function timing(values) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return {
-    n: sorted.length,
-    avg: mean(sorted),
-    median: sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+  const at = q => {
+    const pos = q * (sorted.length - 1), lo = Math.floor(pos);
+    return sorted[lo] + (sorted[Math.min(lo + 1, sorted.length - 1)] - sorted[lo]) * (pos - lo);
   };
+  return { n: sorted.length, avg: mean(sorted), median: at(0.5), p85: at(0.85) };
 }
-const cycleTiming = (items, id) => timing(items.filter(i => i.cy && (id == null || i.cy.p === id)).map(i => i.cy.ms));
+function cycleTiming(items, id) {
+  const mine = items.filter(i => i.cy && (id == null || i.cy.p === id));
+  const t = timing(mine.filter(i => i.cy.status === 'timed').map(i => i.cy.ms));
+  const late = mine.filter(i => i.cy.status === 'late').length;
+  const nolink = mine.filter(i => i.cy.status === 'nolink').length;
+  if (!t) return late || nolink ? { n: 0, late, nolink } : null;
+  return { ...t, late, nolink };
+}
 const mergeTiming = (prs, id) => timing(prs.filter(pr => pr.mt != null && (id == null || pr.p === id)).map(pr => pr.mt));
 
 /* Under a day in hours, otherwise in days - weekday days, as weekends are left out. */
@@ -1052,10 +1093,38 @@ function fmtSpan(ms) {
   if (ms == null) return '-';
   const hours = ms / 3600000;
   if (hours < 1) return '<1 h';
-  return hours < 24 ? `${fmt(hours)} h` : `${fmt(hours / 24)} days`;
+  return hours < 24 ? `${fmt(hours)} h` : `${fmt(hours / 24)} ${Math.round(hours / 2.4) === 10 ? 'day' : 'days'}`;
 }
 const countOf = (n, what) => `${fmt(n)} ` + (n === 1 ? what : what === 'story or bug' ? 'stories and bugs' : what + 's');
-const spanParts = t => t ? { value: fmtSpan(t.avg), sub: `median ${fmtSpan(t.median)}` } : { value: '-', sub: '' };
+const spanSummary = t => `average ${fmtSpan(t.avg)} - 85th percentile ${fmtSpan(t.p85)}`;
+/* What the active-to-PR figure couldn't time, and why. */
+function coverageText(c) {
+  const parts = [];
+  if (c.nolink) parts.push(`${fmt(c.nolink)} finished with no linked PR`);
+  if (c.late) parts.push(`${fmt(c.late)} had a PR before the card moved`);
+  return parts.length ? `Not timed: ${parts.join(', ')}` : '';
+}
+function cycleTip(c) {
+  if (!c) return null;
+  const covered = c.n + c.late + c.nolink;
+  return (c.n ? `Median ${fmtSpan(c.median)}, ${spanSummary(c)}\n` : '') +
+    `Timed ${fmt(c.n)} of ${countOf(covered, 'story or bug')}, weekends left out` +
+    (coverageText(c) ? `\n${coverageText(c)}` : '');
+}
+const mergeTip = t => t ? `Median ${fmtSpan(t.median)}, ${spanSummary(t)}\nover ${countOf(t.n, 'completed PR')}, weekends left out` : null;
+
+/* Comments per PR, over the PRs completed inside the window - all of them,
+   and those from someone other than the PR's author. */
+function commentStats(prs, id) {
+  const list = prs.filter(pr => pr.cm && pr.mt != null && (id == null || pr.p === id));
+  if (!list.length) return null;
+  return { ...timing(list.map(pr => pr.cm[0])), reviewers: timing(list.map(pr => pr.cm[1])) };
+}
+const commentTip = c => c
+  ? `Median ${fmt(c.median)}, average ${fmt(c.avg)}, 85th percentile ${fmt(c.p85)} comments per PR\n` +
+    `From reviewers: median ${fmt(c.reviewers.median)}, average ${fmt(c.reviewers.avg)}\n` +
+    `over ${countOf(c.n, 'completed PR')}; Azure DevOps' own notes (votes, pushes) aren't counted`
+  : null;
 /* Every state Azure DevOps knows for these types, in workflow order - not just
    the ones some item happens to be in right now. */
 function knownStates() {
@@ -1066,10 +1135,7 @@ function knownStates() {
   const at = name => { const i = order.indexOf(name.toLowerCase()); return i < 0 ? 999 : i; };
   return [...names.values()].sort((a, b) => at(a) - at(b));
 }
-const activeNames = () => knownStates().filter(isActiveState).join(' / ') || 'an in-development state';
-const reviewNames = () => knownStates().filter(s => REVIEW.has(s.toLowerCase())).join(' / ')
-  || (STATS.reviewStates || []).join(' / ') || 'review';
-
+const activeNames = () => knownStates().filter(isActiveState).join(' / ') || 'an in-progress state';
 /* "SCH - Story", "SCH: Story", "[SCH] Story" - but not "SCHEMA story". */
 function hasTitlePrefix(title, prefix) {
   const t = (title || '').trimStart().toLowerCase();
@@ -1132,6 +1198,7 @@ function teamModel(team) {
     handedOff:     scope.handedOff,
     cycle:         cycleTiming(items),
     merge:         mergeTiming(prs),
+    comments:      commentStats(prs),
     taskHours:     sum(scope.openTasks, t => t.rem)
   };
 }
@@ -1209,6 +1276,7 @@ function personRows(ids, scope, recent) {
       workDone:  workTotal(work),
       cycle:     cycleTiming(scope.items, id),
       merge:     mergeTiming(prs, id),
+      comments:  commentStats(prs, id),
       act
     };
   }).sort(byWorkDone);
@@ -1629,15 +1697,22 @@ function renderTeamSection(model, index) {
   tiles.appendChild(tile('Pull requests', fmt(prCount('active') + prCount('draft')), 'open',
     `${prCount('draft')} drafts - ${prCount('completed')} completed, ${prCount('abandoned')} abandoned since ${longDay(toDate(STATS.from))}`));
 
-  const cycle = spanParts(model.cycle);
-  tiles.appendChild(tile('Active to PR', cycle.value, model.cycle ? 'avg' : '',
-    model.cycle
-      ? `${cycle.sub} - ${countOf(model.cycle.n, 'story or bug')} from ${activeNames()} to ${reviewNames()}, weekends left out`
-      : `No story or bug has gone from ${activeNames()} to ${reviewNames()} since ${longDay(toDate(STATS.from))}`));
-  const merge = spanParts(model.merge);
-  tiles.appendChild(tile('Time to merge', merge.value, model.merge ? 'avg' : '',
-    model.merge
-      ? `${merge.sub} - ${plural(model.merge.n, 'completed PR')}, opened to completed, weekends left out`
+  const cycle = model.cycle;
+  tiles.appendChild(tile('Active to PR', cycle && cycle.n ? fmtSpan(cycle.median) : '-', cycle && cycle.n ? 'median' : '',
+    (cycle && cycle.n
+      ? `${spanSummary(cycle)}\n${countOf(cycle.n, 'story or bug')}, first In Progress state to first linked PR opened, weekends left out`
+      : `No story or bug went from an In Progress state to a linked PR since ${longDay(toDate(STATS.from))}`) +
+    (cycle && coverageText(cycle) ? `\n${coverageText(cycle)}` : '')));
+  const merge = model.merge;
+  tiles.appendChild(tile('Time to merge', merge ? fmtSpan(merge.median) : '-', merge ? 'median' : '',
+    merge
+      ? `${spanSummary(merge)}\n${plural(merge.n, 'completed PR')}, opened to completed, weekends left out`
+      : `No PR completed since ${longDay(toDate(STATS.from))}`));
+  const comments = model.comments;
+  tiles.appendChild(tile('PR comments', comments ? fmt(comments.median) : '-', comments ? 'median / PR' : '',
+    comments
+      ? `average ${fmt(comments.avg)} - from reviewers: median ${fmt(comments.reviewers.median)}, average ${fmt(comments.reviewers.avg)}\n` +
+        `${plural(comments.n, 'completed PR')}; Azure DevOps' own notes aren't counted`
       : `No PR completed since ${longDay(toDate(STATS.from))}`));
   section.appendChild(tiles);
 
@@ -1665,9 +1740,15 @@ function renderTeamSection(model, index) {
     `Effort left multiplies those working days by the people currently closing work: it is combined effort in person-days, ` +
     `not how long it will take. A person's "days to clear" is their own open work at their own pace. ` +
     `Work done counts completed PRs plus closed stories, bugs and tasks. ` +
-    `<b>Active to PR</b> runs from a story or bug's first move into ${activeNames()} to its first move into ${reviewNames()}, ` +
-    `credited to whoever had it then; <b>time to merge</b> runs from a PR being opened to it being completed, credited to its author, ` +
-    `draft time included. Both leave weekends out and count what finished since ${longDay(toDate(STATS.from))}; tasks aren't timed. ` +
+    `<b>Active to PR</b> runs from a story or bug first entering any state Azure DevOps files under In Progress ` +
+    `(here ${activeNames()}) to the first pull request linked to it being opened, credited to the PR's author. ` +
+    `It doesn't depend on how a team names or uses its board states, so it compares fairly across teams - ` +
+    `but only items with a linked PR can be timed, so check how many were. ` +
+    `<b>Time to merge</b> runs from a PR being opened to it being completed, credited to its author, draft time included. ` +
+    `Both leave weekends out and count what finished since ${longDay(toDate(STATS.from))}; tasks aren't timed. ` +
+    `Each shows the median, which one stuck item can't drag about, with the average and 85th percentile alongside. ` +
+    `<b>PR comments</b> counts people's comments on each PR completed in that time - not Azure DevOps' own notes such as votes ` +
+    `and pushes - with the reviewers' share being everyone's but the PR author's. ` +
     (team.areaPaths.length || (team.titlePrefixes || []).length
       ? 'The backlog is every open story, bug and task ' +
         [team.areaPaths.length ? 'under this team\'s area paths' : '',
@@ -1695,6 +1776,77 @@ function prLegend() {
   return legend;
 }
 
+/* ---------- show and hide columns ----------
+   Each table kind (members, people, overview) remembers its hidden columns in
+   this browser. Hiding is a stylesheet rule, so it needs no re-render. */
+const HIDDEN_KEY = 'snoop.hiddenColumns';
+const hiddenColumns = (() => {
+  try { return JSON.parse(localStorage.getItem(HIDDEN_KEY)) || {}; } catch (e) { return {}; }
+})();
+const columnStyle = document.createElement('style');
+document.head.appendChild(columnStyle);
+function applyHiddenColumns() {
+  const rules = Object.entries(hiddenColumns).flatMap(([kind, keys]) => keys.map(k => `table.t-${kind} .col-${k}`));
+  columnStyle.textContent = rules.length ? rules.join(',\n') + ' { display: none; }' : '';
+}
+applyHiddenColumns();
+
+/* columns: [label, class, key] in cell order; the first one can't be hidden. */
+function tagColumns(table, columns) {
+  for (const row of table.rows) {
+    if (row.cells.length !== columns.length) continue;
+    [...row.cells].forEach((cell, i) => cell.classList.add('col-' + columns[i][2]));
+  }
+}
+
+function columnPicker(kind, columns) {
+  const box = el('details', 'colpick');
+  const summary = el('summary');
+  const panel = el('div', 'colpick-panel');
+  const hidden = () => new Set(hiddenColumns[kind] || []);
+  const choosable = columns.slice(1);
+  const label = () => {
+    const n = choosable.filter(c => hidden().has(c[2])).length;
+    summary.textContent = n ? `Columns (${n} hidden)` : 'Columns';
+  };
+  const save = keys => {
+    hiddenColumns[kind] = keys;
+    try { localStorage.setItem(HIDDEN_KEY, JSON.stringify(hiddenColumns)); } catch (e) { /* private window */ }
+    applyHiddenColumns();
+    label();
+  };
+  const boxes = [];
+  for (const [text, , key] of choosable) {
+    const row = el('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = !hidden().has(key);
+    input.addEventListener('change', () => {
+      const keys = hidden();
+      if (input.checked) keys.delete(key); else keys.add(key);
+      save([...keys]);
+    });
+    boxes.push(input);
+    row.append(input, document.createTextNode(text));
+    panel.appendChild(row);
+  }
+  const all = el('button', null, 'Show all');
+  all.type = 'button';
+  all.addEventListener('click', () => { boxes.forEach(b => { b.checked = true; }); save([]); });
+  const actions = el('div', 'actions');
+  actions.appendChild(all);
+  panel.appendChild(actions);
+  box.append(summary, panel);
+  label();
+  return box;
+}
+
+document.addEventListener('click', e => {
+  for (const open of document.querySelectorAll('details.colpick[open]')) {
+    if (!open.contains(e.target)) open.open = false;
+  }
+});
+
 /* People, busiest first. opts.activity adds when each person was active and how
    their output compares with everyone's over that stretch (the People tab). */
 function personTable(rows, unit, opts = {}) {
@@ -1705,16 +1857,18 @@ function personTable(rows, unit, opts = {}) {
   const sprintOk = (v, i) => i >= from && SPRINTS[i].complete;
   const maxSpark = Math.max(1, ...rows.flatMap(p => p.sprints.filter(sprintOk)));
 
-  const table = el('table', 'members');
+  const kind = opts.activity ? 'people' : 'members';
+  const table = el('table', 'members t-' + kind);
   const head = el('tr');
-  const columns = [['Person', 'who']];
-  if (opts.activity) columns.push(['Teams', 'who'], ['First active'], ['Last active'], ['Days active']);
-  columns.push(['Work done', 'who']);
-  if (opts.activity) columns.push(['Pace / sprint'], ['Share while active']);
-  columns.push(['Pull requests', 'who'], ['Open drafts'], ['Time to merge'], ['Active to PR'], ['Stories closed'], ['Points closed'],
-    ['Avg pts / story'], [`Velocity (${unit} / sprint)`, 'who'], ['Open stories'], [`Open ${unit}`]);
-  if (opts.daysToClear) columns.push(['Days to clear']);
-  columns.push(['Task hrs left']);
+  const columns = [['Person', 'who', 'person']];
+  if (opts.activity) columns.push(['Teams', 'who', 'teams'], ['First active', null, 'first'], ['Last active', null, 'last'], ['Days active', null, 'days']);
+  columns.push(['Work done', 'who', 'work']);
+  if (opts.activity) columns.push(['Pace / sprint', null, 'pace'], ['Share while active', null, 'share']);
+  columns.push(['Pull requests', 'who', 'prs'], ['Open drafts', null, 'drafts'], ['Time to merge', null, 'merge'], ['Active to PR', null, 'cycle'],
+    ['Comments / PR', null, 'comments'], ['Stories closed', null, 'stories'], ['Points closed', null, 'points'],
+    ['Avg pts / story', null, 'avgpts'], [`Velocity (${unit} / sprint)`, 'who', 'velocity'], ['Open stories', null, 'open'], [`Open ${unit}`, null, 'openwork']);
+  if (opts.daysToClear) columns.push(['Days to clear', null, 'clear']);
+  columns.push(['Task hrs left', null, 'taskhrs']);
   columns.forEach(([label, cls]) => head.appendChild(el('th', cls || null, label)));
   const thead = el('thead'); thead.appendChild(head); table.appendChild(thead);
 
@@ -1799,10 +1953,10 @@ function personTable(rows, unit, opts = {}) {
     tr.appendChild(prCell);
 
     num(tr, p.prs.draft);
-    const spanCell = (t, what) => num(tr, t ? t.n : 0, t ? fmtSpan(t.avg) : '-',
-      t ? `Average ${fmtSpan(t.avg)}, median ${fmtSpan(t.median)}\nover ${countOf(t.n, what)}, weekends left out` : null);
-    spanCell(p.merge, 'completed PR');
-    spanCell(p.cycle, 'story or bug');
+    const spanCell = (t, tip) => num(tr, t && t.n ? t.n : 0, t && t.n ? fmtSpan(t.median) : '-', tip);
+    spanCell(p.merge, mergeTip(p.merge));
+    spanCell(p.cycle, cycleTip(p.cycle));
+    num(tr, p.comments ? p.comments.n : 0, p.comments ? fmt(p.comments.median) : '-', commentTip(p.comments));
     num(tr, p.done);
 
     const ptsCell = el('td', p.points ? null : 'zero');
@@ -1830,21 +1984,27 @@ function personTable(rows, unit, opts = {}) {
     body.appendChild(tr);
   }
   table.appendChild(body);
+  tagColumns(table, columns);
 
+  const box = el('div');
+  box.appendChild(columnPicker(kind, columns));
   const wrap = el('div', 'scroll-x');
   wrap.appendChild(table);
-  return wrap;
+  box.appendChild(wrap);
+  return box;
 }
 
 function renderTeamOverview(models) {
   const box = el('div');
   box.appendChild(el('h3', null, `ALL TEAMS - STATS SINCE ${longDay(toDate(STATS.from)).toUpperCase()}`));
 
-  const table = el('table');
+  const table = el('table', 't-overview');
   const head = el('tr');
-  [['Team', 'who'], ['Members'], ['Velocity / sprint'], ['Open work'], ['Working days left'],
-   ['Likely finish'], ['Fast - slow'], ['Open PRs'], ['Drafts'], ['Active to PR'], ['Time to merge']]
-    .forEach(([label, cls]) => head.appendChild(el('th', cls || null, label)));
+  const columns = [['Team', 'who', 'team'], ['Members', null, 'members'], ['Velocity / sprint', null, 'velocity'], ['Open work', null, 'openwork'],
+    ['Working days left', null, 'daysleft'], ['Likely finish', null, 'finish'], ['Fast - slow', null, 'range'], ['Open PRs', null, 'openprs'],
+    ['Drafts', null, 'drafts'], ['Active to PR (median / 85th)', null, 'cycle'], ['Time to merge (median / 85th)', null, 'merge'],
+    ['PR-linked', null, 'linked'], ['Comments / PR (median / avg)', null, 'comments']];
+  columns.forEach(([label, cls]) => head.appendChild(el('th', cls || null, label)));
   const thead = el('thead'); thead.appendChild(head); table.appendChild(thead);
 
   const body = el('tbody');
@@ -1864,14 +2024,26 @@ function renderTeamOverview(models) {
     const prs = s => model.prs.filter(pr => pr.s === s).length;
     tr.appendChild(el('td', null, prs('active') + prs('draft')));
     tr.appendChild(el('td', null, prs('draft')));
-    for (const [t, what] of [[model.cycle, 'story or bug'], [model.merge, 'completed PR']]) {
-      const td = tr.appendChild(el('td', t ? null : 'zero', t ? fmtSpan(t.avg) : '-'));
-      if (t) td.dataset.tip = `Average ${fmtSpan(t.avg)}, median ${fmtSpan(t.median)}\nover ${countOf(t.n, what)}, weekends left out`;
+    for (const [t, tip] of [[model.cycle, cycleTip(model.cycle)], [model.merge, mergeTip(model.merge)]]) {
+      const timed = t && t.n;
+      const td = tr.appendChild(el('td', timed ? null : 'zero', timed ? `${fmtSpan(t.median)} / ${fmtSpan(t.p85)}` : '-'));
+      if (tip) td.dataset.tip = tip;
     }
+    if (model.cycle) {
+      const covered = model.cycle.n + model.cycle.late + model.cycle.nolink;
+      const pct = Math.round(100 * model.cycle.n / covered);
+      const td = tr.appendChild(el('td', pct >= 70 ? null : 'zero', `${pct}%`));
+      td.dataset.tip = cycleTip(model.cycle) + '\nUnder ~70% and the team mostly doesn\'t link PRs, so its figure isn\'t comparable.';
+    } else tr.appendChild(el('td', 'zero', '-'));
+    const c = model.comments;
+    const ctd = tr.appendChild(el('td', c ? null : 'zero', c ? `${fmt(c.median)} / ${fmt(c.avg)}` : '-'));
+    if (c) ctd.dataset.tip = commentTip(c);
     body.appendChild(tr);
   });
   table.appendChild(body);
+  tagColumns(table, columns);
 
+  box.appendChild(columnPicker('overview', columns));
   const wrap = el('div', 'scroll-x');
   wrap.appendChild(table);
   box.appendChild(wrap);
@@ -1967,7 +2139,10 @@ function renderPeople() {
     `is their slice of all the work anyone on the roster finished between their first and last active days. ` +
     `Velocity likewise only averages the sprints since each person's first activity. Only stories count towards points. ` +
     `<b>Time to merge</b> is from opening a PR to completing it, by author; <b>active to PR</b> is from a story or bug first entering ` +
-    `${activeNames()} to first reaching ${reviewNames()}, by whoever had it then. Both leave weekends out.`;
+    `an In Progress state (${activeNames()}) to its first linked PR being opened, by the PR's author. ` +
+    `Both show the median; hover for the average, 85th percentile and how many were timed. Both leave weekends out. ` +
+    `<b>Comments / PR</b> is the median number of comments on the PRs each person completed. ` +
+    `Use <b>Columns</b> above a table to hide the ones you don't need; the choice is remembered in this browser.`;
   view.appendChild(note);
 }
 

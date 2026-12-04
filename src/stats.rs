@@ -22,6 +22,10 @@ pub struct Raw {
     items: Vec<Item>,
     /// Every state seen, in ADO's workflow order, with its category.
     states: Vec<(String, String)>,
+    /// PRs linked to a work item that aren't in the configured repos, by id.
+    linked: HashMap<i64, Value>,
+    /// Comments on each PR completed in the window, by id: (all, from reviewers).
+    comments: HashMap<i64, (usize, usize)>,
 }
 
 /// A state the item moved into, when, and who it was assigned to at the time.
@@ -40,6 +44,8 @@ struct Item {
     /// Every state change, oldest first. Only fetched for stories and bugs
     /// that have started, for timing how long they take to reach review.
     history: Vec<Transition>,
+    /// Pull requests linked to the item (its Development section).
+    pull_requests: Vec<i64>,
     fields: Value,
     category: String,
     closed: Option<NaiveDate>,
@@ -119,9 +125,97 @@ pub async fn fetch(ado: &Ado, s: &Settings, today: NaiveDate) -> Result<Raw> {
 
     let (prs, items) = tokio::join!(fetch_prs(ado, s, &from_iso), fetch_items(ado, s, from));
     let (items, states) = items?;
-    let raw = Raw { from, today, prs, items, states };
+    let (linked, comments) = tokio::join!(fetch_linked_prs(ado, s, &prs, &items), fetch_pr_comments(ado, s, &prs, from));
+    let raw = Raw { from, today, prs, items, states, linked, comments };
     println!("Team stats since {from}: {} PRs, {} stories/bugs/tasks", raw.prs.len(), raw.items.len());
     Ok(raw)
+}
+
+/// People's comments on a PR - not Azure DevOps' own notes (votes, pushes,
+/// status changes) or deleted ones: (all of them, those from someone other
+/// than the PR's author).
+fn count_comments(threads: &[Value], author: &str) -> (usize, usize) {
+    let mut all = 0;
+    let mut reviewers = 0;
+    for comment in threads.iter().filter_map(|t| t["comments"].as_array()).flatten() {
+        if str_at(comment, &["commentType"]) == "system" || comment["isDeleted"].as_bool() == Some(true) {
+            continue;
+        }
+        all += 1;
+        if !str_at(comment, &["author", "uniqueName"]).eq_ignore_ascii_case(author) {
+            reviewers += 1;
+        }
+    }
+    (all, reviewers)
+}
+
+/// Comment counts for every PR completed inside the window, by PR id.
+async fn fetch_pr_comments(ado: &Ado, s: &Settings, prs: &[(String, Value)], from: NaiveDate) -> HashMap<i64, (usize, usize)> {
+    let base = format!("https://dev.azure.com/{}/{}/_apis", s.config.organization, escape(&s.config.project));
+    let done: Vec<&(String, Value)> = prs
+        .iter()
+        .filter(|(_, pr)| str_at(pr, &["status"]) == "completed" && local(&pr["closedDate"]).is_some_and(|d| d.date_naive() >= from))
+        .collect();
+    let results = join_all(done.iter().map(|(repo, pr)| {
+        let id = pr["pullRequestId"].as_i64().unwrap_or(0);
+        let url = format!("{base}/git/repositories/{}/pullRequests/{id}/threads?api-version=7.1", escape(repo));
+        async move { (id, ado.get(&url).await) }
+    }))
+    .await;
+    let mut out = HashMap::new();
+    for ((_, pr), (id, result)) in done.iter().zip(results) {
+        match result {
+            Ok(threads) => {
+                out.insert(id, count_comments(&values(threads), str_at(pr, &["createdBy", "uniqueName"])));
+            }
+            Err(err) => println!("WARNING: comments on PR {id} - {err:#}"),
+        }
+    }
+    println!("PR comments: {} completed PRs", out.len());
+    out
+}
+
+/// "vstfs:///Git/PullRequestId/{project}%2F{repo}%2F{id}" - how a work item
+/// links to a pull request.
+fn linked_pr_id(url: &str) -> Option<i64> {
+    const PREFIX: &str = "vstfs:///git/pullrequestid/";
+    if url.len() <= PREFIX.len() || !url[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let rest = url[PREFIX.len()..].replace("%2F", "/").replace("%2f", "/");
+    rest.rsplit('/').next()?.parse().ok()
+}
+
+/// PRs linked to a timed story or bug but opened in a repo Snoop doesn't
+/// watch - another team's, say - fetched one by one so the link still counts.
+async fn fetch_linked_prs(ado: &Ado, s: &Settings, prs: &[(String, Value)], items: &[Item]) -> HashMap<i64, Value> {
+    let known: HashSet<i64> = prs.iter().filter_map(|(_, pr)| pr["pullRequestId"].as_i64()).collect();
+    let mut wanted: Vec<i64> = items
+        .iter()
+        .filter(|i| !i.history.is_empty())
+        .flat_map(|i| i.pull_requests.iter().copied())
+        .filter(|id| !known.contains(id))
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let org = &s.config.organization;
+    let results = join_all(wanted.iter().map(|id| {
+        let url = format!("https://dev.azure.com/{org}/_apis/git/pullrequests/{id}?api-version=7.1");
+        async move { (*id, ado.get(&url).await) }
+    }))
+    .await;
+    let mut out = HashMap::new();
+    for (id, result) in results {
+        // A PR in another org, or one since deleted, just goes untimed.
+        if let Ok(pr) = result {
+            out.insert(id, pr);
+        }
+    }
+    println!("Linked PRs outside the watched repos: {} of {} found", out.len(), wanted.len());
+    out
 }
 
 /// Everything created in the window, plus anything still open, so a draft that
@@ -264,10 +358,21 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate) -> Result<(Vec<It
                         .find(|l| str_at(l, &["rel"]) == "System.LinkTypes.Hierarchy-Reverse")
                         .and_then(|l| str_at(l, &["url"]).rsplit('/').next()?.parse().ok())
                 });
+                let pull_requests = item["relations"]
+                    .as_array()
+                    .map(|links| {
+                        links
+                            .iter()
+                            .filter(|l| str_at(l, &["rel"]) == "ArtifactLink")
+                            .filter_map(|l| linked_pr_id(str_at(l, &["url"])))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 items.push(Item {
                     id: item["id"].as_i64().unwrap_or(0),
                     project: project_index,
                     history: vec![],
+                    pull_requests,
                     fields,
                     category,
                     closed,
@@ -334,6 +439,15 @@ fn transitions(updates: &[Value]) -> Vec<Transition> {
 pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
     let st = &s.config.stats;
 
+    // Every PR a work item might link to, by id.
+    let by_id: HashMap<i64, &Value> = raw
+        .prs
+        .iter()
+        .map(|(_, pr)| pr)
+        .chain(raw.linked.values())
+        .filter_map(|pr| Some((pr["pullRequestId"].as_i64()?, pr)))
+        .collect();
+
     let prs: Vec<Value> = raw
         .prs
         .iter()
@@ -351,6 +465,8 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
                 "p": person, "r": repo, "s": status, "c": day("creationDate"), "x": day("closedDate"),
                 // To the minute, for time to merge.
                 "ct": stamp(&pr["creationDate"]), "xt": stamp(&pr["closedDate"]),
+                // Comments, for completed PRs: [all, from reviewers].
+                "cm": pr["pullRequestId"].as_i64().and_then(|id| raw.comments.get(&id)).map(|(all, rev)| json!([all, rev])),
             }))
         })
         .collect();
@@ -396,6 +512,18 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
                         })
                         .collect::<Vec<_>>()
                 }),
+                // The first linked PR: [opened, its author], ending the "active to PR" clock.
+                "lp": item
+                    .pull_requests
+                    .iter()
+                    .filter_map(|id| by_id.get(id))
+                    .filter_map(|pr| Some((stamp(&pr["creationDate"])?, *pr)))
+                    .min_by(|a, b| a.0.cmp(&b.0))
+                    .map(|(at, pr)| {
+                        json!([at, resolver.find(str_at(pr, &["createdBy", "displayName"]), str_at(pr, &["createdBy", "uniqueName"]))])
+                    }),
+                // Linked PRs, found or not: none at all means the team doesn't link them.
+                "lpn": item.pull_requests.len(),
             })
         })
         .collect();
@@ -443,7 +571,6 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
         "hoursPerDay": st.hours_per_dev_day,
         "stateOrder": st.state_order,
         "handedOffStates": st.handed_off_states,
-        "reviewStates": st.review_states,
         "teams": teams,
         "prs": prs,
         "items": items,
@@ -463,6 +590,30 @@ mod tests {
         let types = query_types(&["User Story".into(), "Feature".into(), "bug".into(), "Epic".into(), "Product Backlog Item".into()]);
         assert_eq!(types, ["User Story", "Product Backlog Item", "Bug", "Task"]);
         assert!(Kind::of("Bug") == Kind::Bug && Kind::of("Task") == Kind::Task && Kind::of("User Story") == Kind::Story);
+    }
+
+    #[test]
+    fn counts_peoples_comments_only() {
+        let threads: Vec<Value> = serde_json::from_str(
+            r#"[
+                { "comments": [
+                    { "commentType": "text", "author": { "uniqueName": "sam@contoso.com" } },
+                    { "commentType": "text", "author": { "uniqueName": "Robin@contoso.com" } } ] },
+                { "comments": [ { "commentType": "system", "author": { "uniqueName": "sam@contoso.com" } } ] },
+                { "comments": [ { "commentType": "text", "isDeleted": true, "author": { "uniqueName": "sam@contoso.com" } } ] },
+                { "properties": {} }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(count_comments(&threads, "robin@contoso.com"), (2, 1));
+    }
+
+    #[test]
+    fn reads_pull_request_links() {
+        assert_eq!(linked_pr_id("vstfs:///Git/PullRequestId/0a1b%2F2c3d%2F4417"), Some(4417));
+        assert_eq!(linked_pr_id("vstfs:///git/pullrequestid/0a1b%2f2c3d%2f12"), Some(12));
+        assert_eq!(linked_pr_id("vstfs:///Git/Commit/0a1b%2F2c3d%2Fabc123"), None);
+        assert_eq!(linked_pr_id("vstfs:///Git/PullRequestId/"), None);
     }
 
     #[test]

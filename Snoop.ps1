@@ -99,8 +99,6 @@ $DefaultConfig = [ordered]@{
                              'Done', 'Closed', 'Completed')
         # Work out of the developers' hands (Test, with QA): not work left, not done either.
         handedOffStates  = @('Test', 'Testing', 'QA', 'In QA', 'Resolved')
-        # Reaching one of these stops the "active to PR" clock.
-        reviewStates     = @('PR Review', 'PR', 'Code Review', 'In Review')
     }
 }
 
@@ -934,6 +932,7 @@ if (-not $SkipTeamStats) {
     # --- PRs: everything created in the stats window, plus anything still open,
     #     so a draft that has sat for a year still shows up as a draft.
     $StatsPrs   = @{}
+    $LinkedPrCache = @{}
     $statsRepos = @(@($Repository) + @($Teams | ForEach-Object { $_.Repos }) | Where-Object { $_ } | Sort-Object -Unique)
 
     foreach ($repo in $statsRepos) {
@@ -954,6 +953,25 @@ if (-not $SkipTeamStats) {
         if ($status -eq 'active' -and $pr.isDraft) { $status = 'draft' }
         $closed = ConvertTo-Local $pr.closedDate
         $opened = ConvertTo-Local $pr.creationDate
+
+        # People's comments on a PR completed in the window - not Azure DevOps'
+        # own notes (votes, pushes) or deleted ones: [all, from reviewers].
+        $commentCounts = $null
+        if ($status -eq 'completed' -and $closed -and $closed -ge $StatsFrom) {
+            try {
+                $threadsUri = "$ApiBase/git/repositories/$([uri]::EscapeDataString($entry.Repo))/pullRequests/$($pr.pullRequestId)/threads?api-version=7.1"
+                $said = @(foreach ($thread in @((Invoke-Ado -Uri $threadsUri).value)) {
+                    foreach ($comment in @($thread.comments)) {
+                        if (-not $comment -or $comment.commentType -eq 'system' -or $comment.isDeleted) { continue }
+                        $comment
+                    }
+                })
+                $byReviewers = @($said | Where-Object { $_.author.uniqueName -ne $pr.createdBy.uniqueName })
+                $commentCounts = @($said.Count, $byReviewers.Count)
+            }
+            catch { Write-Warning "Comments on PR $($pr.pullRequestId) - $($_.Exception.Message)" }
+        }
+
         [ordered]@{
             p = $person
             r = $entry.Repo
@@ -963,6 +981,7 @@ if (-not $SkipTeamStats) {
             # To the minute, for time to merge.
             ct = $opened.ToString("yyyy-MM-dd'T'HH:mm")
             xt = $(if ($closed -and $closed.Year -lt 9000) { $closed.ToString("yyyy-MM-dd'T'HH:mm") } else { $null })
+            cm = $commentCounts
         }
     })
 
@@ -1094,6 +1113,29 @@ if (-not $SkipTeamStats) {
                     catch { Write-Warning "History for #$($item.id) - $($_.Exception.Message)" }
                 }
 
+                # Pull requests linked to the item; the first one opened stops the
+                # "active to PR" clock. A PR outside the watched repos is fetched by id.
+                $linkedIds = @($item.relations | Where-Object { $_.rel -eq 'ArtifactLink' -and $_.url -match '^vstfs:///Git/PullRequestId/' } |
+                               ForEach-Object { [int](([uri]::UnescapeDataString($_.url) -split '/')[-1]) })
+                $firstPr = $null
+                if ($history -and $linkedIds.Count -gt 0) {
+                    foreach ($prId in $linkedIds) {
+                        $linkedPr = ($StatsPrs.Values | Where-Object { $_.Pr.pullRequestId -eq $prId } | Select-Object -First 1).Pr
+                        if (-not $linkedPr) {
+                            if (-not $LinkedPrCache.ContainsKey($prId)) {
+                                try { $LinkedPrCache[$prId] = Invoke-Ado -Uri "https://dev.azure.com/$Organization/_apis/git/pullrequests/$($prId)?api-version=7.1" }
+                                catch { $LinkedPrCache[$prId] = $null }   # another org, or deleted
+                            }
+                            $linkedPr = $LinkedPrCache[$prId]
+                        }
+                        if (-not $linkedPr) { continue }
+                        $opened = ConvertTo-Local $linkedPr.creationDate
+                        if (-not $firstPr -or $opened -lt $firstPr.Opened) {
+                            $firstPr = @{ Opened = $opened; Author = Find-PersonId -Name $linkedPr.createdBy.displayName -Email $linkedPr.createdBy.uniqueName }
+                        }
+                    }
+                }
+
                 [void]$itemRecords.Add([ordered]@{
                     id  = $item.id
                     pj  = $projectIndex       # index into wiProjects
@@ -1110,6 +1152,9 @@ if (-not $SkipTeamStats) {
                               ForEach-Object { [int](($_.url -split '/')[-1]) }) | Select-Object -First 1)
                     c   = $(if ($closed) { $closed.ToString('yyyy-MM-dd') } else { '' })
                     h   = $history            # [state entered, when, who had it then]
+                    # The first linked PR: [opened, its author]
+                    lp  = $(if ($firstPr) { @($firstPr.Opened.ToString("yyyy-MM-dd'T'HH:mm"), $firstPr.Author) } else { $null })
+                    lpn = $linkedIds.Count
                 })
             }
         }
@@ -1125,7 +1170,6 @@ if (-not $SkipTeamStats) {
         hoursPerDay     = [double](Get-StatsSetting 'hoursPerDevDay')
         stateOrder      = @(Get-StatsSetting 'stateOrder')
         handedOffStates = @(Get-StatsSetting 'handedOffStates')
-        reviewStates    = @(Get-StatsSetting 'reviewStates')
         teams           = @($Teams | ForEach-Object {
             $team    = $_
             # null tells the page to work the members out from who has PRs in the repos.
