@@ -319,7 +319,9 @@ there's more than one). For each team it shows:
     of work. Seven people get a colour, and the rest are grouped as **Everyone
     else**, named under the chart and in each column's tooltip: people outside
     the team, people not on the roster (often a missing alias), or work nobody
-    could be credited with. The burn-up has the forecast running forward (the
+    could be credited with. Click a name in the legend to hide them (again to
+    bring them back) and see the rest more clearly; the scale fits whoever is
+    left, and **Show all** puts everyone back. The burn-up has the forecast running forward (the
     50% line inside the 15–85% range) and the scope as it grew. Both start the
     sprint before the team first closed a story.
   - **Each person over time**: a row per person and a cell per sprint, darker
@@ -349,7 +351,8 @@ aren't on the roster: their work still counts for the team, just not in anyone's
 
 The **People** tab shows what everyone on the roster got done across every team
 and repo, most work done first, plus when each person was first and last active
-and how many days that spans. What's still open (drafts, open stories and work,
+and how many days that spans. Its chart compares people with each other, so
+**Everyone else** starts hidden there; click it in the legend to show it. What's still open (drafts, open stories and work,
 task hours) is left to each team's tab. Velocity averages only the sprints since
 a person's first activity, so a newcomer isn't averaged over months they weren't
 there. Column headings say what each figure is: a total, a median or an average.

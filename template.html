@@ -330,6 +330,13 @@
 
   .legend-row { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 11px; color: var(--dim); margin: 0 0 10px; }
   .legend-row span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-row .toggle { cursor: pointer; user-select: none; border-radius: 3px; }
+  .legend-row .toggle:hover { color: var(--text); }
+  .legend-row .toggle.off { text-decoration: line-through; opacity: 0.45; }
+  .legend-row .toggle:focus-visible, .legend-action:focus-visible { outline: 1px solid #9ec5e0; outline-offset: 2px; }
+  .legend-row .legend-hint { color: var(--dimmer); }
+  .legend-action { background: none; border: none; padding: 0; font: inherit; color: #9ec5e0; cursor: pointer; }
+  .legend-action:hover { text-decoration: underline; }
   .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
   .key.line { width: 14px; height: 2px; border-radius: 1px; }
   .key.wash { opacity: .25; }
@@ -830,7 +837,7 @@ const PR_STATES = [
 ];
 
 // since: the "Forecast from" date (set by renderVelocityWindow before anything is drawn).
-const teamState = { since: null, forecastFrom: null, selected: 'overview', timeline: 'velocity' };
+const teamState = { since: null, forecastFrom: null, selected: 'overview', timeline: 'velocity', hidden: {} };
 
 const toDate   = s => new Date(s + 'T00:00:00Z');
 const shortDay = d => d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -1670,7 +1677,29 @@ function chartBox(title, sub, legend) {
   if (legend) {
     const row = el('div', 'legend-row');
     for (const item of legend) {
+      if (item.action) {
+        const button = el('button', 'legend-action', item.label);
+        button.type = 'button';
+        button.dataset.key = 'show-all';
+        button.addEventListener('click', item.action);
+        row.appendChild(button);
+        continue;
+      }
+      if (item.hint) { row.appendChild(el('span', 'legend-hint', item.label)); continue; }
       const span = el('span');
+      if (item.onClick) {
+        // Toggles a series on and off: a struck-through name is hidden.
+        span.className = 'toggle' + (item.off ? ' off' : '');
+        span.tabIndex = 0;
+        span.setAttribute('role', 'button');
+        span.setAttribute('aria-pressed', String(!item.off));
+        span.dataset.key = item.key;
+        span.title = item.off ? 'Show again' : 'Hide from the chart';
+        span.addEventListener('click', item.onClick);
+        span.addEventListener('keydown', e => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); item.onClick(); }
+        });
+      }
       const key = el('i', 'key' + (item.line ? ' line' : '') + (item.wash ? ' wash' : ''));
       key.style.background = item.color;
       if (item.opacity) key.style.opacity = item.opacity;
@@ -1918,93 +1947,126 @@ function timelineCharts(rows, scope, from, model) {
   const others = shown.map(i => Math.max(0, totals[i] - sum(named, n => series(n.p)[i])));
 
   // --- stacked columns ---
+  // Click a name in the legend to take them out (and again to put them back),
+  // to see the rest more clearly; the scale fits whoever is left. Remembered
+  // per chart until the page reloads. The People tab compares people with
+  // each other, not the overall total, so Everyone else starts hidden there.
+  const OTHERS = 'others';
+  const ctx = model ? 'team:' + model.team.name : 'people';
+  const hidden = teamState.hidden[ctx] || (teamState.hidden[ctx] = new Set(model ? [] : [OTHERS]));
   const plotW = W - l - r, plotH = H - t - b;
-  const scale = niceScale(Math.max(1, avg, ...shown.map(i => totals[i])));
-  const y = v => t + plotH - (v / scale.top) * plotH;
   const band = plotW / shown.length, barW = Math.min(34, band * 0.66), labelEvery = Math.ceil(52 / band);
 
-  const legend = named.map(n => ({ label: n.p.name, color: n.color }));
-  if (others.some(v => v > 0)) legend.push({ label: 'Everyone else (named below)', color: OTHERS_COLOR });
-  const title = model
-    ? (byWork ? 'Work done per sprint, by person' : `Velocity (${unit} closed per sprint), by person`)
-    : `Work over time - ${metric} per sprint, by person`;
-  const box = chartBox(title,
-    (byWork ? `Finished pieces of work per ${STATS.sprintDays}-day sprint, each counted once, by who did them.`
-            : `${unit === 'pts' ? 'Story points' : 'Stories'} closed per ${STATS.sprintDays}-day sprint, by who did them.`) +
-    (model && !byWork ? ' Bright columns feed the forecast.' : ''), legend);
-  if (!pair) box.style.gridColumn = '1 / -1';
-  box.insertBefore(timelineToggle(), box.querySelector('.legend-row'));
+  const drawColumns = () => {
+    const visible = named.filter(n => !hidden.has(n.p.id));
+    const showOthers = !hidden.has(OTHERS);
+    const hasOthers = others.some(v => v > 0);
+    const filtered = visible.length < named.length || (!showOthers && hasOthers);
+    const shownTotal = (i, j) => sum(visible, n => series(n.p)[i]) + (showOthers ? others[j] : 0);
+    const scale = niceScale(Math.max(1, filtered ? 0 : avg, ...shown.map((i, j) => filtered ? shownTotal(i, j) : totals[i])));
+    const y = v => t + plotH - (v / scale.top) * plotH;
 
-  // On a team's page, the headline velocity sits with the columns it comes from.
-  if (model && !byWork) {
-    const fc = model.forecast, k = model.recent.length;
-    const figure = el('div', 'figure', fmt(fc.velocity));
-    figure.appendChild(el('small', null, ` ${unit} / sprint (avg)`));
-    const notes = [`Last ${plural(k, 'sprint')}, ranging ${fmt(fc.min)} - ${fmt(fc.max)}.`];
-    if (model.doneUnpointed) notes.push(`Unpointed stories count as ~${fmt(model.avgSize)} pts.`);
-    if (unit === 'stories' && model.pointedDone) {
-      notes.push(`Counted in stories: only ${model.pointedDone} of ${model.done.length} closed are pointed.`);
+    const redraw = key => {
+      const next = drawColumns();
+      box.replaceWith(next);
+      // Keep the keyboard where it was.
+      const again = key != null && next.querySelector(`[data-key="${key}"]`);
+      if (again) again.focus();
+    };
+    const toggle = key => () => {
+      if (hidden.has(key)) hidden.delete(key); else hidden.add(key);
+      redraw(key);
+    };
+    const legend = named.map(n => ({ label: n.p.name, color: n.color, key: n.p.id, off: hidden.has(n.p.id), onClick: toggle(n.p.id) }));
+    if (hasOthers) legend.push({ label: 'Everyone else (named below)', color: OTHERS_COLOR, key: OTHERS, off: !showOthers, onClick: toggle(OTHERS) });
+    legend.push(filtered
+      ? { label: 'Show all', action: () => { hidden.clear(); redraw('show-all'); } }
+      : { label: 'Click a name to hide it', hint: true });
+
+    const title = model
+      ? (byWork ? 'Work done per sprint, by person' : `Velocity (${unit} closed per sprint), by person`)
+      : `Work over time - ${metric} per sprint, by person`;
+    const box = chartBox(title,
+      (byWork ? `Finished pieces of work per ${STATS.sprintDays}-day sprint, each counted once, by who did them.`
+              : `${unit === 'pts' ? 'Story points' : 'Stories'} closed per ${STATS.sprintDays}-day sprint, by who did them.`) +
+      (model && !byWork ? ' Bright columns feed the forecast.' : ''), legend);
+    if (!pair) box.style.gridColumn = '1 / -1';
+    box.insertBefore(timelineToggle(), box.querySelector('.legend-row'));
+
+    // On a team's page, the headline velocity sits with the columns it comes from.
+    if (model && !byWork) {
+      const fc = model.forecast, k = model.recent.length;
+      const figure = el('div', 'figure', fmt(fc.velocity));
+      figure.appendChild(el('small', null, ` ${unit} / sprint (avg)`));
+      const notes = [`Last ${plural(k, 'sprint')}, ranging ${fmt(fc.min)} - ${fmt(fc.max)}.`];
+      if (model.doneUnpointed) notes.push(`Unpointed stories count as ~${fmt(model.avgSize)} pts.`);
+      if (unit === 'stories' && model.pointedDone) {
+        notes.push(`Counted in stories: only ${model.pointedDone} of ${model.done.length} closed are pointed.`);
+      }
+      box.insertBefore(figure, box.querySelector('.sub'));
+      box.insertBefore(el('div', 'figure-note', notes.join(' ')), box.querySelector('.sub'));
     }
-    box.insertBefore(figure, box.querySelector('.sub'));
-    box.insertBefore(el('div', 'figure-note', notes.join(' ')), box.querySelector('.sub'));
-  }
 
-  const root = svg('svg', { viewBox: `0 0 ${W} ${H}` });
-  yAxis(root, scale, y, l, W - r);
+    const root = svg('svg', { viewBox: `0 0 ${W} ${H}` });
+    yAxis(root, scale, y, l, W - r);
 
-  shown.forEach((i, j) => {
-    const s = SPRINTS[i], x0 = l + j * band, xb = x0 + (band - barW) / 2;
-    const parts = named.map(n => ({ label: n.p.name, color: n.color, v: series(n.p)[i] }))
-      .concat([{ label: 'Everyone else', color: OTHERS_COLOR, v: others[j] }])
-      .filter(part => part.v > 0);
-    const elsewhere = othersBy(otherPieces.filter(x => x.si === i));
-    const tip = `${range(s)}\n${fmt(totals[i])} ${what} in all` +
-      (parts.length ? '\n' + [...parts].sort((a, c) => c.v - a.v)
-        .map(part => part.label === 'Everyone else' && elsewhere.length
-          ? `Everyone else: ${fmt(part.v)}\n` + elsewhere.map(([who, v]) => `   ${who}: ${fmt(v)}`).join('\n')
-          : `${part.label}: ${fmt(part.v)}`).join('\n') : '') +
-      (recent.has(i) && !byWork ? '\nUsed in the forecast' : '');
-    // Faded: the sprint in progress, and on a team's velocity, sprints too old for the forecast.
-    const opacity = !s.complete ? 0.3 : model && !byWork && !recent.has(i) ? 0.5 : 1;
-    const g = svg('g', { class: 'hit', 'data-tip': tip });
-    g.appendChild(svg('rect', { x: x0, y: t, width: band, height: plotH }));
-    let base = 0;
-    parts.forEach((part, k) => {
-      const y1 = y(base + part.v), y0 = y(base);
-      // A 2px surface gap between stacked segments; the top one gets the rounded cap.
-      const h = Math.max(0.5, y0 - y1 - (k > 0 ? 2 : 0));
-      // Paths, not rects: .hit rect is the invisible hover strip.
-      g.appendChild(svg('path', {
-        d: k === parts.length - 1 ? columnPath(xb, y1, barW, h) : `M${xb},${y1}h${barW}v${h}h${-barW}Z`,
-        fill: part.color, 'fill-opacity': opacity
-      }));
-      base += part.v;
+    shown.forEach((i, j) => {
+      const s = SPRINTS[i], x0 = l + j * band, xb = x0 + (band - barW) / 2;
+      const parts = visible.map(n => ({ label: n.p.name, color: n.color, v: series(n.p)[i] }))
+        .concat(showOthers ? [{ label: 'Everyone else', color: OTHERS_COLOR, v: others[j] }] : [])
+        .filter(part => part.v > 0);
+      const elsewhere = othersBy(otherPieces.filter(x => x.si === i));
+      const tip = `${range(s)}\n${fmt(totals[i])} ${what} in all` + (filtered ? `, ${fmt(shownTotal(i, j))} shown` : '') +
+        (parts.length ? '\n' + [...parts].sort((a, c) => c.v - a.v)
+          .map(part => part.label === 'Everyone else' && elsewhere.length
+            ? `Everyone else: ${fmt(part.v)}\n` + elsewhere.map(([who, v]) => `   ${who}: ${fmt(v)}`).join('\n')
+            : `${part.label}: ${fmt(part.v)}`).join('\n') : '') +
+        (recent.has(i) && !byWork ? '\nUsed in the forecast' : '');
+      // Faded: the sprint in progress, and on a team's velocity, sprints too old for the forecast.
+      const opacity = !s.complete ? 0.3 : model && !byWork && !recent.has(i) ? 0.5 : 1;
+      const g = svg('g', { class: 'hit', 'data-tip': tip });
+      g.appendChild(svg('rect', { x: x0, y: t, width: band, height: plotH }));
+      let base = 0;
+      parts.forEach((part, k) => {
+        const y1 = y(base + part.v), y0 = y(base);
+        // A 2px surface gap between stacked segments; the top one gets the rounded cap.
+        const h = Math.max(0.5, y0 - y1 - (k > 0 ? 2 : 0));
+        // Paths, not rects: .hit rect is the invisible hover strip.
+        g.appendChild(svg('path', {
+          d: k === parts.length - 1 ? columnPath(xb, y1, barW, h) : `M${xb},${y1}h${barW}v${h}h${-barW}Z`,
+          fill: part.color, 'fill-opacity': opacity
+        }));
+        base += part.v;
+      });
+      root.appendChild(g);
+      if ((shown.length - 1 - j) % labelEvery === 0) {
+        root.appendChild(svg('text', { x: x0 + band / 2, y: H - 8, 'text-anchor': 'middle' }, s.complete ? shortDay(s.from) : 'now'));
+      }
     });
-    root.appendChild(g);
-    if ((shown.length - 1 - j) % labelEvery === 0) {
-      root.appendChild(svg('text', { x: x0 + band / 2, y: H - 8, 'text-anchor': 'middle' }, s.complete ? shortDay(s.from) : 'now'));
+
+    // The forecast's average, across the sprints it comes from: the whole
+    // team's, so not drawn while anyone is hidden.
+    if (model && !byWork && !filtered && model.recent.length && avg > 0) {
+      const x1 = l + (model.recent[0] - from) * band;
+      const x2 = l + (model.recent[model.recent.length - 1] - from + 1) * band;
+      root.appendChild(svg('line', { x1, x2, y1: y(avg), y2: y(avg), stroke: 'var(--text)', 'stroke-width': 1, 'pointer-events': 'none' }));
+      root.appendChild(svg('line', { x1: x2, x2: W - r + 4, y1: y(avg), y2: y(avg), stroke: 'var(--text)', 'stroke-width': 1, 'stroke-opacity': 0.35, 'pointer-events': 'none' }));
+      root.appendChild(svg('text', { x: W - r + 7, y: y(avg) + 3.5, fill: 'var(--text)' }, `avg ${fmt(avg)}`));
     }
-  });
+    box.appendChild(root);
 
-  // The forecast's average, across the sprints it comes from.
-  if (model && !byWork && model.recent.length && avg > 0) {
-    const x1 = l + (model.recent[0] - from) * band;
-    const x2 = l + (model.recent[model.recent.length - 1] - from + 1) * band;
-    root.appendChild(svg('line', { x1, x2, y1: y(avg), y2: y(avg), stroke: 'var(--text)', 'stroke-width': 1, 'pointer-events': 'none' }));
-    root.appendChild(svg('line', { x1: x2, x2: W - r + 4, y1: y(avg), y2: y(avg), stroke: 'var(--text)', 'stroke-width': 1, 'stroke-opacity': 0.35, 'pointer-events': 'none' }));
-    root.appendChild(svg('text', { x: W - r + 7, y: y(avg) + 3.5, fill: 'var(--text)' }, `avg ${fmt(avg)}`));
-  }
-  box.appendChild(root);
-
-  // Who "Everyone else" is, over the sprints shown.
-  const elsewhere = othersBy(otherPieces);
-  if (elsewhere.length) {
-    const why = named.length < active.length
-      ? `only the ${named.length} who did the most get a colour`
-      : model ? 'work by people outside this team' : 'work on nobody\'s row';
-    box.appendChild(el('div', 'figure-note others-note',
-      `Everyone else (${why}): ` + elsewhere.map(([who, v]) => `${who} ${fmt(v)}`).join(' · ')));
-  }
+    // Who "Everyone else" is, over the sprints shown.
+    const elsewhere = othersBy(otherPieces);
+    if (elsewhere.length) {
+      const why = named.length < active.length
+        ? `only the ${named.length} who did the most get a colour`
+        : model ? 'work by people outside this team' : 'work on nobody\'s row';
+      box.appendChild(el('div', 'figure-note others-note',
+        `Everyone else (${why}): ` + elsewhere.map(([who, v]) => `${who} ${fmt(v)}`).join(' · ')));
+    }
+    return box;
+  };
+  const box = drawColumns();
 
   // --- heatmap: one row per person ---
   const people = active;
