@@ -136,6 +136,10 @@ pub struct StatsConfig {
     pub handed_off_states: Vec<String>,
     /// Days off (YYYY-MM-DD), left out of working days like weekends.
     pub holidays: Vec<String>,
+    /// Features (titles or ids) whose work isn't developer work - design,
+    /// backlog grooming - left out of every team and person figure, with
+    /// everything under them.
+    pub exclude_features: Vec<String>,
 }
 
 impl Default for StatsConfig {
@@ -155,6 +159,7 @@ impl Default for StatsConfig {
             ]),
             handed_off_states: names(&["Test", "Testing", "QA", "In QA", "Resolved"]),
             holidays: vec![],
+            exclude_features: vec![],
         }
     }
 }

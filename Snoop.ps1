@@ -101,6 +101,9 @@ $DefaultConfig = [ordered]@{
         handedOffStates  = @('Test', 'Testing', 'QA', 'In QA', 'Resolved')
         # Days off (yyyy-MM-dd), left out of working days like weekends.
         holidays         = @()
+        # Features (titles or ids) whose work isn't developer work - design,
+        # backlog grooming - left out of the stats with everything under them.
+        excludeFeatures  = @()
     }
 }
 
@@ -930,6 +933,68 @@ function Find-StatsPersonId {
     return $OutsiderIds[$key]
 }
 
+$ExcludeFeatures = @(@(Get-StatsSetting 'excludeFeatures') | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+$ExcludedCount   = 0
+$FeatureTree     = @{}   # id -> @{ Title; Parent }, for everything seen and the features above it
+$FeatureTried    = @{}
+
+function Get-ParentId {
+    param($Item)
+    foreach ($link in @($Item.relations)) {
+        if ($link -and $link.rel -eq 'System.LinkTypes.Hierarchy-Reverse') { return [int](($link.url -split '/')[-1]) }
+    }
+    return $null
+}
+
+function Test-UnderExcludedFeature {
+    <# Whether an item, or anything above it, is an excluded feature: an id, or
+       a title in any case. Twelve levels is deeper than any real hierarchy,
+       and safe from a loop of links. #>
+    param([int] $Id)
+    $at = $Id
+    for ($depth = 0; $depth -lt 12 -and $null -ne $at; $depth++) {
+        if ($ExcludeFeatures -contains "$at") { return $true }
+        $node = $FeatureTree[$at]
+        if (-not $node) { return $false }
+        foreach ($name in $ExcludeFeatures) {
+            if ($name -notmatch '^\d+$' -and $name -ieq "$($node.Title)".Trim()) { return $true }
+        }
+        $at = $node.Parent
+    }
+    return $false
+}
+
+function Remove-ExcludedWork {
+    <# Drops work under an excluded feature before anything else is fetched for
+       it. Only stories, bugs and tasks are loaded, so the features and epics
+       above them are fetched here, a level at a time. #>
+    param([object[]] $Items)
+    if (-not $ExcludeFeatures.Count) { return $Items }
+    foreach ($item in $Items) { $FeatureTree[[int]$item.id] = @{ Title = $item.fields.'System.Title'; Parent = Get-ParentId $item } }
+    for ($round = 0; $round -lt 6; $round++) {
+        $missing = @($FeatureTree.Values | ForEach-Object { $_.Parent } |
+            Where-Object { $null -ne $_ -and -not $FeatureTree.ContainsKey($_) -and -not $FeatureTried.ContainsKey($_) } | Sort-Object -Unique)
+        if (-not $missing.Count) { break }
+        foreach ($id in $missing) { $FeatureTried[$id] = $true }
+        for ($i = 0; $i -lt $missing.Count; $i += 200) {
+            $chunk = $missing[$i..([math]::Min($i + 199, $missing.Count - 1))]
+            # One that can't be fetched just ends the climb: its work stays in.
+            $found = @()
+            try {
+                $found = @((Invoke-Ado -Uri "https://dev.azure.com/$WorkItemOrg/_apis/wit/workitemsbatch?api-version=7.1" -Method Post `
+                    -Body (@{ ids = @($chunk); '$expand' = 'relations'; errorPolicy = 'omit' } | ConvertTo-Json)).value)
+            }
+            catch { Write-Warning "Features above the work: $($_.Exception.Message)" }
+            foreach ($parent in $found) {
+                if ($parent) { $FeatureTree[[int]$parent.id] = @{ Title = $parent.fields.'System.Title'; Parent = Get-ParentId $parent } }
+            }
+        }
+    }
+    $kept = @($Items | Where-Object { -not (Test-UnderExcludedFeature ([int]$_.id)) })
+    $script:ExcludedCount += $Items.Count - $kept.Count
+    return $kept
+}
+
 # The teams were read with the rest of the config, near the top.
 if ($Teams.Count -eq 0) {
     $Teams += [pscustomobject]@{
@@ -1079,6 +1144,7 @@ if (-not $SkipTeamStats) {
             Write-Progress -Activity "Stories and tasks ($wiProject)" -PercentComplete (100 * $i / $ids.Count)
             # The batch call leaves System.Parent out; relations carry it instead.
             $items = @((Invoke-Ado -Uri "$wiBase/wit/workitemsbatch?api-version=7.1" -Method Post -Body (@{ ids = $chunk; '$expand' = 'relations' } | ConvertTo-Json)).value)
+            $items = @(Remove-ExcludedWork $items)
 
             foreach ($item in $items) {
                 $f        = $item.fields
@@ -1197,6 +1263,8 @@ if (-not $SkipTeamStats) {
         stateOrder      = @(Get-StatsSetting 'stateOrder')
         handedOffStates = @(Get-StatsSetting 'handedOffStates')
         holidays        = @(Get-StatsSetting 'holidays')
+        # Left out as not developer work: the features, and how many items.
+        excluded        = @{ features = @($ExcludeFeatures); items = $ExcludedCount }
         teams          = @($Teams | ForEach-Object {
             $team    = $_
             # null tells the page to work the members out from who has PRs in the repos.

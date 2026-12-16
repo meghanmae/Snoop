@@ -27,6 +27,8 @@ pub struct Raw {
     linked: HashMap<i64, Value>,
     /// Comments on each PR completed in the window, by id: (all, from reviewers).
     comments: HashMap<i64, (usize, usize)>,
+    /// Stories, bugs and tasks left out for sitting under an excluded feature.
+    excluded: usize,
 }
 
 /// A state the item moved into, when, and who it was assigned to at the time.
@@ -128,13 +130,13 @@ pub async fn fetch(ado: &Ado, s: &Settings, today: NaiveDate, cache: &Store) -> 
 
     let pr_ado = ado.step("Stats: PRs");
     let (prs, items) = tokio::join!(fetch_prs(&pr_ado, s, &from_iso), fetch_items(ado, s, from, cache));
-    let (items, states) = items?;
+    let (items, states, excluded) = items?;
     let (linked_ado, comment_ado) = (ado.step("Stats: linked PRs"), ado.step("Stats: PR comments"));
     let (linked, comments) = tokio::join!(
         fetch_linked_prs(&linked_ado, s, &prs, &items, cache),
         fetch_pr_comments(&comment_ado, s, &prs, from, today, cache)
     );
-    let raw = Raw { from, today, prs, items, states, linked, comments };
+    let raw = Raw { from, today, prs, items, states, linked, comments, excluded };
     println!("Team stats since {from}: {} PRs, {} stories/bugs/tasks", raw.prs.len(), raw.items.len());
     Ok(raw)
 }
@@ -287,7 +289,7 @@ async fn fetch_prs(ado: &Ado, s: &Settings, from_iso: &str) -> Vec<(String, Valu
     lists.into_iter().flatten().collect()
 }
 
-async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) -> Result<(Vec<Item>, Vec<(String, String)>)> {
+async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) -> Result<(Vec<Item>, Vec<(String, String)>, usize)> {
     let c = &s.config;
     let history_ado = ado.step("Stats: state history");
     let ado = &ado.step("Stats: work items");
@@ -307,6 +309,9 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) ->
     }
 
     let mut items = vec![];
+    let mut excluded = 0;
+    // Titles and parents of the features and epics above the work, as they're found.
+    let mut tree: HashMap<i64, (String, Option<i64>)> = HashMap::new();
     for (project_index, project) in s.work_item_projects.iter().enumerate() {
         let base = format!("https://dev.azure.com/{}/{}/_apis", s.work_item_org, escape(project));
 
@@ -390,12 +395,7 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) ->
                         _ => continue,
                     }
                 }
-                let parent = item["relations"].as_array().and_then(|links| {
-                    links
-                        .iter()
-                        .find(|l| str_at(l, &["rel"]) == "System.LinkTypes.Hierarchy-Reverse")
-                        .and_then(|l| str_at(l, &["url"]).rsplit('/').next()?.parse().ok())
-                });
+                let parent = parent_of(&item);
                 let pull_requests = item["relations"]
                     .as_array()
                     .map(|links| {
@@ -422,6 +422,16 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) ->
         }
         println!("Stories, bugs and tasks: {}/{project}  {}", s.work_item_org, ids.len());
 
+        // Work under an excluded feature goes before anything else is fetched for it.
+        if !c.stats.exclude_features.is_empty() {
+            let before = items.len();
+            drop_excluded(ado, &s.work_item_org, &c.stats.exclude_features, &mut items, &mut tree).await;
+            if items.len() < before {
+                println!("Left out under {}: {} stories, bugs and tasks", c.stats.exclude_features.join(", "), before - items.len());
+            }
+            excluded += before - items.len();
+        }
+
         // State history, for how long work takes to reach review. Tasks don't
         // go through review, and nothing that hasn't started has a history yet.
         let wanted: Vec<usize> = (0..items.len())
@@ -445,7 +455,72 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) ->
         }
         println!("State history: {}/{project}  {fetched} stories and bugs", s.work_item_org);
     }
-    Ok((items, state_order))
+    Ok((items, state_order, excluded))
+}
+
+/// The work item's parent, from its relations.
+fn parent_of(item: &Value) -> Option<i64> {
+    item["relations"].as_array().and_then(|links| {
+        links
+            .iter()
+            .find(|l| str_at(l, &["rel"]) == "System.LinkTypes.Hierarchy-Reverse")
+            .and_then(|l| str_at(l, &["url"]).rsplit('/').next()?.parse().ok())
+    })
+}
+
+/// Drops every item with an excluded feature (by title or id) anywhere above
+/// it. Only stories, bugs and tasks are loaded, so the features and epics above
+/// them are fetched here, a level at a time. One that can't be fetched just
+/// ends the climb: its work stays in.
+async fn drop_excluded(ado: &Ado, org: &str, excluded: &[String], items: &mut Vec<Item>, tree: &mut HashMap<i64, (String, Option<i64>)>) {
+    for item in items.iter() {
+        tree.insert(item.id, (str_at(&item.fields, &["System.Title"]).to_string(), item.parent));
+    }
+    let url = format!("https://dev.azure.com/{org}/_apis/wit/workitemsbatch?api-version=7.1");
+    let mut tried: HashSet<i64> = HashSet::new();
+    for _ in 0..6 {
+        let mut missing: Vec<i64> =
+            tree.values().filter_map(|(_, parent)| *parent).filter(|p| !tree.contains_key(p) && !tried.contains(p)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            break;
+        }
+        tried.extend(&missing);
+        let batches = join_all(missing.chunks(200).map(|chunk| {
+            let body = json!({ "ids": chunk, "$expand": "relations", "errorPolicy": "omit" });
+            let url = &url;
+            async move { ado.post(url, &body).await }
+        }))
+        .await;
+        for found in batches.into_iter().filter_map(Result::ok).flat_map(values) {
+            if let Some(id) = found["id"].as_i64() {
+                tree.insert(id, (str_at(&found["fields"], &["System.Title"]).to_string(), parent_of(&found)));
+            }
+        }
+    }
+    items.retain(|item| !under_excluded(tree, excluded, item.id));
+}
+
+/// Whether an item, or anything above it, is one of the excluded features:
+/// an id, or a title in any case.
+fn under_excluded(tree: &HashMap<i64, (String, Option<i64>)>, excluded: &[String], id: i64) -> bool {
+    let ids: HashSet<i64> = excluded.iter().filter_map(|e| e.trim().parse().ok()).collect();
+    let titles: Vec<&str> = excluded.iter().map(|e| e.trim()).filter(|e| !e.is_empty() && e.parse::<i64>().is_err()).collect();
+    let mut at = Some(id);
+    // Deep enough for any real hierarchy, and safe from a loop of links.
+    for _ in 0..12 {
+        let Some(current) = at else { return false };
+        if ids.contains(&current) {
+            return true;
+        }
+        let Some((title, parent)) = tree.get(&current) else { return false };
+        if titles.iter().any(|t| t.eq_ignore_ascii_case(title.trim())) {
+            return true;
+        }
+        at = *parent;
+    }
+    false
 }
 
 /// Local time to the minute, without a zone: the page measures it against
@@ -648,6 +723,8 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
         "stateOrder": st.state_order,
         "handedOffStates": st.handed_off_states,
         "holidays": st.holidays,
+        // Left out as not developer work: the features, and how many items.
+        "excluded": { "features": st.exclude_features, "items": raw.excluded },
         "teams": teams,
         "prs": prs,
         "items": items,
@@ -677,6 +754,37 @@ mod tests {
         // The same person again, however their name is written: the same id.
         assert_eq!(people.id("Yamil Font", "YAMIL@contoso.com"), -2);
         assert_eq!(people.names, ["Font, Yamil", "Carvajal, Jon"]);
+    }
+
+    #[test]
+    fn work_under_an_excluded_feature_is_left_out() {
+        let tree: HashMap<i64, (String, Option<i64>)> = [
+            (1, ("Design".to_string(), Some(100))),        // the feature, under an epic
+            (2, ("Wireframes".to_string(), Some(1))),     // a story under it
+            (3, ("Sketch the login".to_string(), Some(2))), // a task under that
+            (4, ("Groom the backlog".to_string(), Some(1))), // a task straight under it
+            (5, ("Build the login".to_string(), Some(6))),
+            (6, ("Login".to_string(), None)),
+            (7, ("Orphan task".to_string(), Some(999))), // parent never found
+            (100, ("Q3".to_string(), None)),
+        ]
+        .into_iter()
+        .collect();
+        let by_title = ["  design ".to_string()];
+        for id in [1, 2, 3, 4] {
+            assert!(under_excluded(&tree, &by_title, id), "{id} should be out");
+        }
+        for id in [5, 6, 7, 100] {
+            assert!(!under_excluded(&tree, &by_title, id), "{id} should stay");
+        }
+        // By id, including one Snoop couldn't fetch.
+        assert!(under_excluded(&tree, &["1".to_string()], 3));
+        assert!(under_excluded(&tree, &["999".to_string()], 7));
+        assert!(!under_excluded(&tree, &[], 3));
+        // A loop of parent links doesn't hang.
+        let looped: HashMap<i64, (String, Option<i64>)> =
+            [(1, ("a".to_string(), Some(2))), (2, ("b".to_string(), Some(1)))].into_iter().collect();
+        assert!(!under_excluded(&looped, &by_title, 1));
     }
 
     #[test]

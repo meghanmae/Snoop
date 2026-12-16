@@ -2374,6 +2374,7 @@ function renderTeamSection(model, index) {
     ['Credit', 'A finished story or bug goes to whoever had it when it first went In Progress, else its PR\'s author.'],
     ['Cycle and lead time', 'First In Progress to closed, and created to closed, in working time.'],
     ['Active to PR, time to merge', 'First In Progress to the first linked PR, and PR opened to completed, in working time.'],
+    ...(STATS.excluded && STATS.excluded.items ? [['Left out', `${fmt(STATS.excluded.items)} ${STATS.excluded.items === 1 ? 'item' : 'stories, bugs and tasks'} under ${STATS.excluded.features.join(', ')}, as not developer work.`]] : []),
     ['Backlog', team.areaPaths.length || (team.titlePrefixes || []).length
       ? 'Every story, bug and task under this team\'s area paths or title prefixes, assigned or not.'
       : 'The members\' work plus anything linked to a PR in these repos; add area paths or title prefixes to include the rest.']

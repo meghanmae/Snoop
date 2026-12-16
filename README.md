@@ -245,6 +245,7 @@ The Teams tab looks back much further than `daysBack`, set under `stats`:
 | `stateOrder` | Work item states, first to last, for ordering the state chart. The default covers the usual names: New, To Do, Approved, Committed, In Progress, PR Review, Test, Done and the like. A state that isn't listed goes with the others at the same stage. |
 | `handedOffStates` | States where the developers are finished but the work isn't done, such as Test with QA (default Test, Testing, QA, In QA, Resolved). Stories in these states don't count as open work; instead the finish date adds the team's median wait in them. |
 | `holidays` | Days off, as `"2026-12-25"`. Left out of working days like weekends, in timings and forecasts. |
+| `excludeFeatures` | Features, by title (any case) or id, whose work isn't developer work - design, wireframes, backlog grooming. Every story, bug and task under them is left out of the Teams and People stats, so it doesn't count as anyone's work, velocity or open work. The Activity tab still shows it. Each team page lists how many items were left out under **How these figures are worked out**. |
 
 Each card shows its figure and a sentence or two; hover it for the detail.
 Under each page, **How these figures are worked out** opens a one-line summary
