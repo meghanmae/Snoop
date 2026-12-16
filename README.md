@@ -204,7 +204,7 @@ A bare list of repos is enough. The longer form fixes the two guesses Snoop make
 | Field | Without it |
 |---|---|
 | `members` | anyone on the roster with a PR in the team's repos |
-| `areaPaths` / `titlePrefixes` | the team's backlog is the open stories assigned to its members, so unassigned stories are missed |
+| `areaPaths` / `titlePrefixes` | the team's backlog is the work its members did or hold, plus anything linked to a PR in its repos; other unassigned stories are missed |
 
 `"enabled": false` switches a team off without deleting it: its repos, members
 and backlog are left out until it's switched back on.
@@ -224,44 +224,67 @@ The Teams tab looks back much further than `daysBack`, set under `stats`:
 | `monthsBack` | How far back to read PRs and closed stories (default 6) |
 | `sprintLengthDays` | Sprint length (default 14) |
 | `sprintAnchorDate` | The first day of any one sprint, e.g. `"2026-01-05"`, so the periods line up with your real sprints and the sprint in progress stays out of the average. Without it, sprints are rolling periods ending today. |
-| `velocitySprints` | How many recent sprints the forecast averages (default 6; also switchable on the page) |
+| `velocitySprints` | The starting point for **Forecast from** in the sidebar (default 6 sprints back, shown as the nearest preset or a date). On the page, pick past 3, 6 or 12 months, all loaded history, or any date: the forecast averages the complete sprints that started on or after it. The choice is remembered in your browser. Presets that reach back past `monthsBack` are greyed out. |
 | `storyTypes` | Work item types that carry points (default User Story / PBI / Story). Bugs, tasks, features and epics never count towards points, even if listed: bugs and tasks are tracked as their own kinds, and features and epics are left out. |
 | `hoursPerDevDay` | Converts task Remaining Work hours into dev-days (default 6) |
 | `stateOrder` | Work item states, first to last, for ordering the state chart. The default covers the usual names: New, To Do, Approved, Committed, In Progress, PR Review, Test, Done and the like. A state that isn't listed goes with the others at the same stage. |
-| `handedOffStates` | States where the developers are finished but the work isn't done, such as Test with QA (default Test, Testing, QA, In QA, Resolved). Stories in these states don't count as open work, so they stay out of the finish estimate. |
+| `handedOffStates` | States where the developers are finished but the work isn't done, such as Test with QA (default Test, Testing, QA, In QA, Resolved). Stories in these states don't count as open work; instead the finish date adds the team's median wait in them. |
+| `holidays` | Days off, as `"2026-12-25"`. Left out of working days like weekends, in timings and forecasts. |
 
 Each team gets its own tab (with an **Overview** tab comparing them all when
 there's more than one). For each team it shows:
 
-- **Velocity**: story points closed per sprint, averaged over recent sprints, with a slow
-  and fast figure from the slower and faster halves of those sprints. Teams that
-  don't point their stories get a story count instead; a story without points,
-  closed or open, counts at the team's average story size. Sprints before the team
-  first closed a story are left out of the average.
+- **Velocity**: story points closed per sprint, averaged over recent sprints, with
+  the lowest and highest of those sprints alongside. Points are used only when at
+  least 70% of closed stories carry them; otherwise stories are counted. Above that
+  bar, a story without points, closed or open, counts at the team's average story
+  size. Sprints before the team first closed a story are left out of the average.
+  Without `sprintAnchorDate` the page warns: rolling periods split real sprints,
+  which makes velocity jumpy and the range wide.
 - **Open work**: points on the stories still with the developers, split into not
   started (New, To Do, Approved...) and in development (Committed, In Progress,
   PR Review...). Stories in a `handedOffStates` state, such as Test, and done or
   removed ones are left out; the tile says how many are with QA. State categories
   come from ADO, so Closed, Done, Cut etc. all work. Unpointed stories count at
   the team's average story size.
-- **Likely finish**: open work ÷ velocity, as working days from today and a date,
-  with the slow–fast range.
-- **Effort left**: those working days × the people currently closing work, in
+- **Likely finish**: a Monte Carlo forecast. It replays the recent sprints'
+  velocities at random, thousands of times, until the open work is done; half the
+  runs finish by the date shown (**50% likely**), and 85% by the later one. That is
+  when the developers are done, so the median time stories have spent in the
+  `handedOffStates` (with QA) is added on top. With points, the same forecast by
+  story count is shown alongside as a check.
+- **By task count**: a separate check on the points, never the main forecast.
+  Each story is sized by how many tasks it was broken into (done or not), and
+  the same Monte Carlo forecast runs on that. Stories with no tasks yet count at
+  the average. The tile also gives a rank correlation between tasks and points
+  on stories that have both - how far task count can stand in for size here -
+  and its hover lists the open stories with the most tasks, pointed or not.
+  Teams that don't break stories into tasks get no figure.
+- **Effort left** (on the Likely finish card): the developers' working days × the people currently closing work, in
   **person-days**. It's combined effort, not calendar time: 6 people with 68
   working days left is ~405 person-days, but still finishes in 68 working days.
   Also shown as task hours if your tasks carry Remaining Work.
+- **Cycle time**: how long a story or bug takes once started - from first
+  entering an *In Progress* state to its final close. If it was sent back to the
+  backlog, the clock starts again. The tile splits the average into time in
+  development, time with QA (`handedOffStates`) and time elsewhere (resolved,
+  reopened...); averages are used for the split because they add up to the whole,
+  where medians don't. Items closed without ever going In Progress aren't timed.
+- **Lead time**: from a story or bug being created to its final close, so the
+  wait in the backlog is included. Cycle time is how fast the team works; lead
+  time is how long a request waits for it.
 - **Active to PR**: the time from a story or bug first entering any state Azure
   DevOps files under *In Progress* (Committed, Active, Doing... whatever your
   process calls it) to the first pull request linked to it being opened.
   Because it relies on ADO's own state groups and on PRs rather than on state
   names, it compares fairly across teams with different processes. Only items
   with a linked PR (the work item's Development section, or `#1234` in the PR)
-  can be timed, so the tile says how many weren't: finished with no linked PR,
-  or linked to a PR opened before the card moved. Tasks aren't timed.
+  can be timed, so the tile says how many weren't: finished with no linked PR.
+  A PR opened before the card moved counts as zero. Tasks aren't timed.
 - **Time to merge**: the time from a PR being opened to being completed, draft
   time included.
   Both show the **median**, with the average and 85th percentile alongside, leave
-  weekends out, and only count what finished inside the stats window. The
+  weekends and holidays out, and only count what finished inside the stats window. The
   Overview tab puts every team's median and 85th percentile side by side, with
   **PR-linked**: the share of finished stories and bugs that could be timed.
   Under ~70% the team mostly doesn't link PRs, so its figure isn't comparable.
@@ -269,32 +292,43 @@ there's more than one). For each team it shows:
   completed in the window, with the reviewers' share (everyone but the PR's
   author) alongside. Azure DevOps' own notes, such as votes and pushes, aren't
   counted.
-- **Charts**: velocity per sprint and a burn-up with the forecast running forward,
-  both starting the sprint before the team first closed a story; and stories,
-  bugs and tasks broken down by state in workflow order (New, To Do, Approved,
+- **Charts**: velocity per sprint and a burn-up with the forecast running forward
+  (the 50% line inside the 15–85% range) and the scope as it grew over time, both starting the sprint before the team first closed a story; and stories
+  and bugs broken down by state in workflow order - a bar for all of them, then
+  one each for stories and bugs; tasks are left out, as steps of a story (New, To Do, Approved,
   Committed, In Progress, PR Review, Test, Done... whatever your process uses)
   with the share in each. Click a segment, or a count, to open
   exactly those items as a query in Azure DevOps. The link carries the item ids,
   so a segment of more than ~700 items opens the newest ones that fit.
-- **Per member**, most work done first: work done (completed PRs plus closed
-  stories, bugs and tasks), PRs split into completed / abandoned / active / draft,
-  open drafts, time to merge (by author), active to PR (by the linked PR's
+- **Per member**, most work done first: work done (each finished piece once:
+  closed stories and bugs, tasks with no story above them, and completed PRs no
+  work item links to - a story with four tasks and a PR is one piece, not six), PRs split into completed / abandoned / active / draft,
+  open drafts, cycle and lead time (on the stories and bugs credited to them), time to merge (by author), active to PR (by the linked PR's
   author), comments per PR (on the PRs they authored), stories and points closed, average points per story, a velocity
   sparkline, open work and how many working days it would take them at their pace.
   **Columns** above each table shows or hides its columns; the choice is
   remembered in your browser.
 
-The **People** tab shows the same per-person figures for everyone on the roster
-across every team and repo, most work done first, plus when each person was
-first and last active and how many days that spans. Since someone who joined
-last month can't match someone who's been around all year, two columns even it
-out: **pace** (work done per sprint while active) and **share while active**
-(their slice of all the work anyone finished between their first and last
-active days). Snoop only looks back `stats.monthsBack`, so a `*` on the first
+A finished story or bug is credited to whoever had it when it first went In
+Progress (else the author of its linked PR), not whoever it was assigned to when
+it closed - stories are often handed to QA or the product owner to close.
+Per-person figures describe what happened; they're noisy over a few sprints and
+aren't a measure of anyone's worth.
+
+Team totals - velocity, PR counts, timings and comments - include people who
+aren't on the roster: their work still counts for the team, just not in anyone's row.
+
+The **People** tab shows what everyone on the roster got done across every team
+and repo, most work done first, plus when each person was first and last active
+and how many days that spans. What's still open (drafts, open stories and work,
+task hours) is left to each team's tab. Velocity averages only the sprints since
+a person's first activity, so a newcomer isn't averaged over months they weren't
+there. Column headings say what each figure is: a total, a median or an average.
+Snoop only looks back `stats.monthsBack`, so a `*` on the first
 active date means they were already active when the window opened.
 
 The forecast assumes the backlog stops growing. New work pushes the date out, so
-re-run it often. `-SkipTeamStats` skips the whole pass.
+re-run it often; the Open work tile and the burn-up show how fast scope has grown lately. `-SkipTeamStats` skips the whole pass.
 ### Pointing it at a different repo
 
 Edit `organization`, `project` and the `teams` in the config — or just override

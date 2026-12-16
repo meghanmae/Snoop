@@ -99,6 +99,8 @@ $DefaultConfig = [ordered]@{
                              'Done', 'Closed', 'Completed')
         # Work out of the developers' hands (Test, with QA): not work left, not done either.
         handedOffStates  = @('Test', 'Testing', 'QA', 'In QA', 'Resolved')
+        # Days off (yyyy-MM-dd), left out of working days like weekends.
+        holidays         = @()
     }
 }
 
@@ -947,8 +949,9 @@ if (-not $SkipTeamStats) {
 
     $prRecords = @(foreach ($entry in $StatsPrs.Values) {
         $pr     = $entry.Pr
+        # Off-roster authors stay in, as -1: their PRs still count in the team's
+        # totals, just not in anyone's row.
         $person = Find-PersonId -Name $pr.createdBy.displayName -Email $pr.createdBy.uniqueName
-        if ($person -lt 0) { continue }
         $status = $pr.status
         if ($status -eq 'active' -and $pr.isDraft) { $status = 'draft' }
         $closed = ConvertTo-Local $pr.closedDate
@@ -973,6 +976,7 @@ if (-not $SkipTeamStats) {
         }
 
         [ordered]@{
+            id = $pr.pullRequestId
             p = $person
             r = $entry.Repo
             s = $status            # active | draft | completed | abandoned
@@ -1155,6 +1159,11 @@ if (-not $SkipTeamStats) {
                     # The first linked PR: [opened, its author]
                     lp  = $(if ($firstPr) { @($firstPr.Opened.ToString("yyyy-MM-dd'T'HH:mm"), $firstPr.Author) } else { $null })
                     lpn = $linkedIds.Count
+                    # Their ids: a PR linked to an item is the same work, not more of it,
+                    # and a PR in a team's repos ties the item to that team.
+                    lk  = @($linkedIds)
+                    # Created, to the minute: for lead time, and how the scope has grown.
+                    cr  = $(if ($f.'System.CreatedDate') { (ConvertTo-Local $f.'System.CreatedDate').ToString("yyyy-MM-dd'T'HH:mm") } else { $null })
                 })
             }
         }
@@ -1170,7 +1179,8 @@ if (-not $SkipTeamStats) {
         hoursPerDay     = [double](Get-StatsSetting 'hoursPerDevDay')
         stateOrder      = @(Get-StatsSetting 'stateOrder')
         handedOffStates = @(Get-StatsSetting 'handedOffStates')
-        teams           = @($Teams | ForEach-Object {
+        holidays        = @(Get-StatsSetting 'holidays')
+        teams          = @($Teams | ForEach-Object {
             $team    = $_
             # null tells the page to work the members out from who has PRs in the repos.
             $members = $null

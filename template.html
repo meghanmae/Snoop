@@ -104,6 +104,9 @@
   }
   label.opt:hover { color: #fff; }
   label.opt input { accent-color: #4c9ffe; margin: 0; cursor: pointer; }
+  label.opt.disabled { color: var(--dimmer); cursor: default; }
+  label.opt input.datepick { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+    padding: 2px 4px; font: inherit; font-size: 12px; color-scheme: dark; min-width: 0; flex: 1; }
   .swatch { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
   .opt-count { margin-left: auto; color: var(--dimmer); font-size: 11px; font-variant-numeric: tabular-nums; }
 
@@ -282,6 +285,9 @@
   .chart.wide { grid-column: 1 / -1; }
   .brow { display: grid; grid-template-columns: 70px 44px 1fr; gap: 4px 10px; align-items: center; margin: 4px 0 12px; }
   .brow .blabel { color: #dbe5ef; font-size: 12px; }
+  .brow.btotal { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .brow.btotal .blabel { font-weight: 600; }
+  .brow.btotal .bbar { height: 22px; }
   .brow .bcount { color: var(--dim); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
   .bbar { display: flex; gap: 2px; height: 18px; }
   .bbar > .seg {
@@ -309,6 +315,9 @@
   .chart { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px 8px; min-width: 0; }
   .chart h4 { margin: 0 0 2px; font-size: 12px; font-weight: 500; color: #dbe5ef; }
   .chart .sub { font-size: 11px; color: var(--dimmer); margin-bottom: 8px; }
+  .chart .figure { font-size: 22px; font-weight: 600; color: #e6edf5; margin: 6px 0 2px; font-variant-numeric: normal; }
+  .chart .figure small { font-size: 12px; font-weight: 400; color: var(--dim); }
+  .chart .figure-note { font-size: 11px; color: var(--dim); margin-bottom: 6px; }
   .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
   svg text { fill: var(--dim); font-size: 10.5px; font-family: inherit; font-variant-numeric: tabular-nums; }
   svg .grid-line { stroke: var(--line); stroke-width: 1; }
@@ -815,7 +824,8 @@ const PR_STATES = [
   { key: 'draft',     label: 'Draft' }
 ];
 
-const teamState = { velocitySprints: STATS ? STATS.velocitySprints : 6, selected: 'overview' };
+// since: the "Forecast from" date (set by renderVelocityWindow before anything is drawn).
+const teamState = { since: null, forecastFrom: null, selected: 'overview', timeline: 'velocity' };
 
 const toDate   = s => new Date(s + 'T00:00:00Z');
 const shortDay = d => d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
@@ -826,13 +836,27 @@ const fmt      = n => n == null || !isFinite(n) ? '-' : (Math.round(n * 10) / 10
 const fmtTick  = v => v >= 1000 ? (v / 1000) + 'K' : String(Math.round(v * 10) / 10);
 const plural   = (n, word) => `${fmt(n)} ${n === 1 ? word : word.replace(/y$/, 'ie') + 's'}`;
 
+/* Weekends and stats.holidays are days off. Dates here are local days held as UTC midnights. */
+const HOLIDAYS = new Set((STATS && STATS.holidays) || []);
+const isWorkday = t => {
+  const dow = new Date(t).getUTCDay();
+  return dow !== 0 && dow !== 6 && !HOLIDAYS.has(new Date(t).toISOString().slice(0, 10));
+};
+
 function weekdaysBetween(from, to) {
   let n = 0;
-  for (let t = from.getTime(); t < to.getTime(); t += DAY_MS) {
-    const dow = new Date(t).getUTCDay();
-    if (dow !== 0 && dow !== 6) n++;
-  }
+  for (let t = from.getTime(); t < to.getTime(); t += DAY_MS) if (isWorkday(t)) n++;
   return n;
+}
+
+/* The day `days` working days after `from` - for adding a wait counted in working days. */
+function addWorkdays(from, days) {
+  let t = from.getTime(), left = days;
+  while (left > 0) {
+    t += DAY_MS;
+    if (isWorkday(t)) left -= Math.min(1, left);
+  }
+  return new Date(t);
 }
 
 /* Sprints are fixed-length periods. With stats.sprintAnchorDate they line up
@@ -862,54 +886,109 @@ function buildSprints() {
 
 const SPRINTS = STATS ? buildSprints() : [];
 const TODAY   = STATS ? toDate(STATS.to) : null;
-const SPRINT_WORKDAYS = (SPRINTS.find(s => s.complete) ||
-                         { workdays: Math.round((STATS ? STATS.sprintDays : 14) * 5 / 7) }).workdays;
+// A nominal sprint's working days. A sprint with holidays in it closes less,
+// and that already shows in its velocity.
+const SPRINT_WORKDAYS = Math.max(1, Math.round((STATS ? STATS.sprintDays : 14) * 5 / 7));
 
 if (STATS) {
   for (const item of STATS.items) {
     const t = item.c ? toDate(item.c).getTime() : null;
     item.si = t == null ? -1 : SPRINTS.findIndex(s => t >= s.from.getTime() && t < s.to.getTime());
   }
+  for (const pr of STATS.prs) {
+    const t = pr.s === 'completed' && pr.x ? toDate(pr.x).getTime() : null;
+    pr.si = t == null ? -1 : SPRINTS.findIndex(s => t >= s.from.getTime() && t < s.to.getTime());
+  }
 }
 
-/* The complete sprints the forecast averages. Sprints before `first` - the
-   first one with anything closed - are left out: a team or person that only
-   started recently would otherwise look slow for months of nothing. */
+/* The complete sprints the forecast averages: those that started on or after
+   the "Forecast from" date (teamState.since; null for everything loaded).
+   Sprints before `first` - the first one with anything closed - are left out:
+   a team or person that only started recently would otherwise look slow for
+   months of nothing. If the date leaves nothing, the latest complete sprint. */
 function recentSprints(first = 0) {
   const complete = SPRINTS.map((s, i) => i).filter(i => SPRINTS[i].complete);
   const live     = first > 0 ? complete.filter(i => i >= first) : complete;
   const pool     = live.length ? live : complete;
-  return teamState.velocitySprints > 0 ? pool.slice(-teamState.velocitySprints) : pool;
+  const since    = teamState.since;
+  if (!since) return pool;
+  const picked = pool.filter(i => SPRINTS[i].from.getTime() >= since.getTime());
+  return picked.length ? picked : pool.slice(-1);
 }
 
-/* The range comes from the slower and faster halves of the recent sprints -
-   easier to explain than a standard deviation, and it never goes negative. */
-function forecast(values, remaining) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const half   = Math.ceil(sorted.length / 2);
-  const rates  = {
-    avg:  mean(sorted),
-    low:  mean(sorted.slice(0, half)),
-    high: mean(sorted.slice(sorted.length - half))
+/* Monte Carlo forecast: replay the future as a run of sprints, each one drawn
+   at random from the recent sprints' velocities, until the open work is done -
+   thousands of times. How many sprints that took, sorted, gives the odds:
+   half the runs finished by `avg` (50%), 85% by `low`, only 15% by `high`.
+   Unlike averaging the slow sprints, it knows a bad sprint is usually followed
+   by an ordinary one. Seeded, so the same data always gives the same dates. */
+const MC_TRIALS = 5000, MC_MAX_SPRINTS = 500;
+// Below this share of closed stories pointed, a team is forecast by story count.
+const POINTED_SHARE = 0.7;
+function seededRandom(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-  const out = { remaining, rates };
-  for (const key of Object.keys(rates)) {
-    const sprints = remaining <= 0 ? 0 : rates[key] > 0 ? remaining / rates[key] : Infinity;
+}
+function simulateSprints(values, remaining) {
+  if (remaining <= 0) return [0];
+  if (!values.some(v => v > 0)) return [Infinity];
+  let seed = Math.round(remaining * 1000);
+  for (const v of values) seed = Math.imul(seed ^ Math.round(v * 1000), 2654435761) >>> 0;
+  const rand = seededRandom(seed);
+  const runs = [];
+  for (let trial = 0; trial < MC_TRIALS; trial++) {
+    let done = 0, sprints = 0;
+    while (sprints < MC_MAX_SPRINTS) {
+      const v = values[Math.floor(rand() * values.length)];
+      // The last sprint only needs part of itself.
+      if (v > 0 && done + v >= remaining) { sprints += (remaining - done) / v; done = remaining; break; }
+      done += v;
+      sprints++;
+    }
+    runs.push(done >= remaining ? sprints : Infinity);
+  }
+  return runs.sort((a, b) => a - b);
+}
+// Nearest rank: copes with runs that never finish (Infinity).
+const nearestRank = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))];
+
+function forecast(values, remaining) {
+  const runs = simulateSprints(values, remaining);
+  const out  = { remaining, velocity: mean(values), min: values.length ? Math.min(...values) : 0,
+                 max: values.length ? Math.max(...values) : 0, rates: {} };
+  for (const [key, q] of [['high', 0.15], ['avg', 0.5], ['low', 0.85]]) {
+    const sprints = nearestRank(runs, q);
     out[key] = {
       sprints,
       workdays: sprints * SPRINT_WORKDAYS,
       date: isFinite(sprints) ? new Date(TODAY.getTime() + sprints * STATS.sprintDays * DAY_MS) : null
     };
+    // The steady rate that would land on that date, for drawing the burn-up.
+    out.rates[key] = remaining <= 0 ? out.velocity : sprints > 0 && isFinite(sprints) ? remaining / sprints : 0;
   }
   return out;
 }
 
+/* The finish once QA is through: the developers' finish plus the team's usual
+   wait in the handed-off states (qaDays working days). */
+function doneBy(f, qaDays) {
+  if (!f.date) return { date: null, workdays: Infinity };
+  return { date: qaDays > 0 ? addWorkdays(f.date, qaDays) : f.date, workdays: f.workdays + qaDays };
+}
+
 const ITEMS_BY_ID = new Map(STATS ? STATS.items.map(i => [i.id, i]) : []);
 
+/* The rows of the state breakdown: all the work, then each kind of it. Tasks
+   are left out - they're steps of a story, not work items in their own right. */
 const KINDS = [
-  { key: 'story', label: 'Stories' },
-  { key: 'bug',   label: 'Bugs' },
-  { key: 'task',  label: 'Tasks' }
+  { keys: ['story', 'bug'], label: 'All work', total: true },
+  { keys: ['story'],        label: 'Stories' },
+  { keys: ['bug'],          label: 'Bugs' }
 ];
 
 /* Where a work item stands. "handoff" is work out of the developers' hands -
@@ -968,36 +1047,8 @@ const STATES = (() => {
   return list;
 })();
 
-/* When each person was first and last seen doing anything: opening or closing
-   a PR, closing a story, bug or task, or anything on the Activity grid. */
-const ACTIVITY = new Map();
-/* Finished work with a date - a completed PR or a closed item - for comparing
-   someone's output with everyone else's over the same stretch. */
-const WORK_EVENTS = [];
-(() => {
-  const touch = (p, d) => {
-    if (p == null || p < 0 || !d) return;
-    const a = ACTIVITY.get(p);
-    if (!a) ACTIVITY.set(p, { first: d, last: d });
-    else { if (d < a.first) a.first = d; if (d > a.last) a.last = d; }
-  };
-  if (STATS) {
-    for (const pr of STATS.prs) {
-      touch(pr.p, pr.c);
-      if (pr.s === 'completed' || pr.s === 'abandoned') touch(pr.p, pr.x);
-      if (pr.s === 'completed' && pr.x) WORK_EVENTS.push({ p: pr.p, d: pr.x });
-    }
-    for (const item of STATS.items) {
-      if (!item.c) continue;
-      touch(item.p, item.c);
-      if (item.p >= 0) WORK_EVENTS.push({ p: item.p, d: item.c });
-    }
-  }
-  for (const evt of DATA.events) touch(evt.p, evt.d);
-})();
-
 /* ---------- how long things take ----------
-   Two clocks, both with weekends left out, built to compare teams whose
+   Two clocks, both with weekends and holidays left out, built to compare teams whose
    boards work differently:
    - Active to PR: a story or bug's first move into any state Azure DevOps
      files under "In Progress" (Committed, Active, Doing... whatever the
@@ -1023,8 +1074,7 @@ function businessMs(from, to) {
   if (!from || !to || to <= from) return 0;
   let total = 0;
   for (let day = Math.floor(from.getTime() / DAY_MS) * DAY_MS; day < to.getTime(); day += DAY_MS) {
-    const dow = new Date(day).getUTCDay();
-    if (dow === 0 || dow === 6) continue;
+    if (!isWorkday(day)) continue;
     total += Math.min(to.getTime(), day + DAY_MS) - Math.max(from.getTime(), day);
   }
   return total;
@@ -1047,23 +1097,134 @@ function activeToPr(item) {
     else if (!start && isActiveState(state)) { start = when; started = true; }
   }
   if (!started && !pr) started = item.h.some(([state]) => isActiveState(state));
-  const credit = pr && pr.p >= 0 ? pr.p : item.p;
+  const credit = pr && pr.p >= 0 ? pr.p : item.w;
   if (pr) {
     if (pr.day < STATS.from) return null;
+    // A PR opened before the card moved took no time from active to PR: it
+    // counts as zero rather than being left out, which would skew the median slow.
     return start
       ? { status: 'timed', ms: businessMs(start, pr.at), p: credit }
-      : { status: 'late', p: credit };
+      : { status: 'late', ms: 0, p: credit };
   }
   const finished = phaseOf(item) === 'handoff' || phaseOf(item) === 'done';
-  return started && finished ? { status: 'nolink', p: item.p } : null;
+  return started && finished ? { status: 'nolink', p: item.w } : null;
+}
+
+/* Who did a finished item, or one with QA. It's often reassigned to QA or the
+   product owner on the way, so its assignee now says little. In order:
+   - whoever on the roster had it when it first went In Progress;
+   - else the author of its first linked PR;
+   - else whoever had it last while In Progress;
+   - only with no history at all, its assignee now.
+   -1 means someone not on the roster did it: their work still counts for the
+   team, and isn't handed to whoever happened to close it.
+   Work still in development belongs to its assignee. */
+function workerOf(item) {
+  const phase = phaseOf(item);
+  if (phase !== 'done' && phase !== 'handoff') return item.p;
+  const active = (item.h || []).filter(([state]) => isActiveState(state));
+  const onRoster = active.find(([, , who]) => who != null && who >= 0);
+  if (onRoster) return onRoster[2];
+  if (item.lp) return item.lp[1] != null ? item.lp[1] : -1;
+  if (active.length) return active[active.length - 1][2] != null ? active[active.length - 1][2] : -1;
+  return item.p;
+}
+
+/* Every PR by id, and every PR some work item links to. A completed PR that
+   is linked to a story, bug or task is the same work as that item, not more of it. */
+const PR_BY_ID   = new Map(STATS ? STATS.prs.filter(pr => pr.id != null).map(pr => [pr.id, pr]) : []);
+const LINKED_PRS = new Set(STATS ? STATS.items.flatMap(i => i.lk || []) : []);
+
+/* Start to finish, for a closed story or bug, in working time:
+   - cycle: from first going In Progress to its final close. Sent back to a
+     not-started state, the clock starts again - parked work isn't in flight.
+     Split by where the time went - in development, with QA, or elsewhere
+     (resolved, reopened...) - so the parts add up to the whole.
+   - lead: from being created to its final close, backlog wait included.
+   null where it can't be told: never went In Progress (no cycle), or no history. */
+function flowOf(item) {
+  if (item.k === 'task' || phaseOf(item) !== 'done' || !item.h) return null;
+  const h = item.h;
+  let end = -1;
+  h.forEach(([state], i) => { if (categoryOf(state) === 'Completed') end = i; });
+  if (end < 0) return null;
+  const closed = parseStamp(h[end][1]);
+  const created = item.cr ? parseStamp(item.cr.length > 10 ? item.cr : item.cr + 'T00:00') : null;
+  const lead = created && closed > created ? businessMs(created, closed) : null;
+
+  let start = -1;
+  for (let i = 0; i < end; i++) {
+    if (categoryOf(h[i][0]) === 'Proposed') start = -1;
+    else if (start < 0 && isActiveState(h[i][0])) start = i;
+  }
+  if (start < 0) return { cycle: null, lead };
+  const parts = { dev: 0, qa: 0, other: 0 };
+  for (let i = start; i < end; i++) {
+    const state = h[i][0];
+    const key = HANDED_OFF.has((state || '').toLowerCase()) ? 'qa' : isActiveState(state) ? 'dev' : 'other';
+    parts[key] += businessMs(parseStamp(h[i][1]), parseStamp(h[i + 1][1]));
+  }
+  return { cycle: parts.dev + parts.qa + parts.other, parts, lead };
 }
 
 if (STATS) {
+  for (const item of STATS.items) item.w = workerOf(item);
+  for (const item of STATS.items) item.flow = flowOf(item);
   for (const item of STATS.items) item.cy = activeToPr(item);
   for (const pr of STATS.prs) {
     pr.mt = pr.s === 'completed' && pr.ct && pr.xt && pr.x >= STATS.from
       ? businessMs(parseStamp(pr.ct), parseStamp(pr.xt)) : null;
   }
+}
+
+/* What counts as a piece of finished work, without counting anything twice:
+   - every closed story and bug;
+   - a closed task only when it has no story or bug above it here - otherwise
+     the story already counts it;
+   - a completed PR only when no work item links to it - otherwise the item does. */
+const countsAsWork = {
+  item: i => phaseOf(i) === 'done' && (i.k !== 'task' || i.par == null ||
+             !ITEMS_BY_ID.has(i.par) || ITEMS_BY_ID.get(i.par).k === 'task'),
+  pr:   pr => pr.s === 'completed' && !(pr.id != null && LINKED_PRS.has(pr.id))
+};
+
+/* When each person was first and last seen doing anything: opening or closing
+   a PR, closing a story, bug or task, or anything on the Activity grid. */
+const ACTIVITY = new Map();
+(() => {
+  const touch = (p, d) => {
+    if (p == null || p < 0 || !d) return;
+    const a = ACTIVITY.get(p);
+    if (!a) ACTIVITY.set(p, { first: d, last: d });
+    else { if (d < a.first) a.first = d; if (d > a.last) a.last = d; }
+  };
+  if (STATS) {
+    for (const pr of STATS.prs) {
+      touch(pr.p, pr.c);
+      if (pr.s === 'completed' || pr.s === 'abandoned') touch(pr.p, pr.x);
+    }
+    for (const item of STATS.items) {
+      if (!item.c) continue;
+      touch(item.w, item.c);
+    }
+  }
+  for (const evt of DATA.events) touch(evt.p, evt.d);
+})();
+
+/* How long stories wait with QA: from first entering a handed-off state to
+   closing, in working days. The developers' finish date plus the median of
+   this is when the work is actually done. */
+function qaWait(items) {
+  const waits = [];
+  for (const item of items) {
+    if (item.k === 'task' || phaseOf(item) !== 'done' || !item.h || item.c < STATS.from) continue;
+    let from = null;
+    for (const [state, at] of item.h) {
+      if (!from && HANDED_OFF.has((state || '').toLowerCase())) from = parseStamp(at);
+      else if (from && categoryOf(state) === 'Completed') { waits.push(businessMs(from, parseStamp(at))); break; }
+    }
+  }
+  return timing(waits);
 }
 
 /* Average, median and 85th percentile: the average is pulled about by one
@@ -1080,12 +1241,42 @@ function timing(values) {
 }
 function cycleTiming(items, id) {
   const mine = items.filter(i => i.cy && (id == null || i.cy.p === id));
-  const t = timing(mine.filter(i => i.cy.status === 'timed').map(i => i.cy.ms));
+  // n counts the late ones too, at zero.
+  const t = timing(mine.filter(i => i.cy.status === 'timed' || i.cy.status === 'late').map(i => i.cy.ms));
   const late = mine.filter(i => i.cy.status === 'late').length;
   const nolink = mine.filter(i => i.cy.status === 'nolink').length;
-  if (!t) return late || nolink ? { n: 0, late, nolink } : null;
+  if (!t) return nolink ? { n: 0, late, nolink } : null;
   return { ...t, late, nolink };
 }
+/* Cycle and lead time over closed stories and bugs - a person's are the ones
+   credited to them (workerOf). Means are given for the parts of the cycle
+   because means add up: dev + qa + other = the average cycle time; medians don't. */
+function flowTiming(items, id) {
+  const mine  = items.filter(i => i.flow && (id == null || i.w === id));
+  const timed = mine.filter(i => i.flow.cycle != null);
+  const t = timing(timed.map(i => i.flow.cycle));
+  const part = key => mean(timed.map(i => i.flow.parts[key]));
+  return {
+    cycle:    t && { ...t, dev: part('dev'), qa: part('qa'), other: part('other') },
+    lead:     timing(mine.filter(i => i.flow.lead != null).map(i => i.flow.lead)),
+    // Closed without ever going In Progress: they have a lead time but no cycle time.
+    unstarted: mine.length - timed.length
+  };
+}
+function cycleTimeTip(f) {
+  if (!f || !f.cycle) return null;
+  const c = f.cycle;
+  return `Median ${fmtSpan(c.median)}, ${spanSummary(c)}\n` +
+    `Of the average ${fmtSpan(c.avg)}: ${fmtSpan(c.dev)} in development, ${fmtSpan(c.qa)} with QA` +
+    (c.other >= 3600000 ? `, ${fmtSpan(c.other)} elsewhere (resolved, reopened...)` : '') + '\n' +
+    `${countOf(c.n, 'story or bug')} closed, first In Progress to closed, weekends and holidays left out` +
+    (f.unstarted ? `\n${fmt(f.unstarted)} closed without going In Progress aren't timed` : '');
+}
+const leadTimeTip = f => f && f.lead
+  ? `Median ${fmtSpan(f.lead.median)}, ${spanSummary(f.lead)}\n` +
+    `${countOf(f.lead.n, 'story or bug')} closed, created to closed, backlog wait included, weekends and holidays left out`
+  : null;
+
 const mergeTiming = (prs, id) => timing(prs.filter(pr => pr.mt != null && (id == null || pr.p === id)).map(pr => pr.mt));
 
 /* Under a day in hours, otherwise in days - weekday days, as weekends are left out. */
@@ -1100,18 +1291,18 @@ const spanSummary = t => `average ${fmtSpan(t.avg)} - 85th percentile ${fmtSpan(
 /* What the active-to-PR figure couldn't time, and why. */
 function coverageText(c) {
   const parts = [];
-  if (c.nolink) parts.push(`${fmt(c.nolink)} finished with no linked PR`);
-  if (c.late) parts.push(`${fmt(c.late)} had a PR before the card moved`);
-  return parts.length ? `Not timed: ${parts.join(', ')}` : '';
+  if (c.nolink) parts.push(`Not timed: ${fmt(c.nolink)} finished with no linked PR`);
+  if (c.late) parts.push(`${fmt(c.late)} had a PR before the card moved, counted as zero`);
+  return parts.join('\n');
 }
 function cycleTip(c) {
   if (!c) return null;
-  const covered = c.n + c.late + c.nolink;
+  const covered = c.n + c.nolink;
   return (c.n ? `Median ${fmtSpan(c.median)}, ${spanSummary(c)}\n` : '') +
-    `Timed ${fmt(c.n)} of ${countOf(covered, 'story or bug')}, weekends left out` +
+    `Timed ${fmt(c.n)} of ${countOf(covered, 'story or bug')}, weekends and holidays left out` +
     (coverageText(c) ? `\n${coverageText(c)}` : '');
 }
-const mergeTip = t => t ? `Median ${fmtSpan(t.median)}, ${spanSummary(t)}\nover ${countOf(t.n, 'completed PR')}, weekends left out` : null;
+const mergeTip = t => t ? `Median ${fmtSpan(t.median)}, ${spanSummary(t)}\nover ${countOf(t.n, 'completed PR')}, weekends and holidays left out` : null;
 
 /* Comments per PR, over the PRs completed inside the window - all of them,
    and those from someone other than the PR's author. */
@@ -1144,6 +1335,99 @@ function hasTitlePrefix(title, prefix) {
   return !/[a-z0-9]/.test(t.charAt(prefix.length));
 }
 
+/* ---------- size by task count ----------
+   A second, separate way to size stories: by how many tasks they were broken
+   into. Lots of tasks usually means a more involved story, so this is a check
+   on the points - it never feeds the main forecast. A story's size is all its
+   tasks, done or not, so open and closed stories are measured alike. A story
+   not broken into tasks yet counts at the average for stories that were, the
+   same way an unpointed story counts at the average story size. */
+const CHILD_TASKS = new Map();
+if (STATS) {
+  for (const item of STATS.items) {
+    if (item.k === 'task' && item.par != null) CHILD_TASKS.set(item.par, (CHILD_TASKS.get(item.par) || 0) + 1);
+  }
+}
+const taskCount = item => CHILD_TASKS.get(item.id) || 0;
+
+/* Spearman's rank correlation: do stories with more tasks also carry more
+   points? 1 is perfect agreement, 0 none. Ranks, not raw values, so one huge
+   story can't make the match look better than it is. */
+function rankCorrelation(pairs) {
+  if (pairs.length < 5) return null;
+  const ranks = values => {
+    const order = values.map((v, i) => [v, i]).sort((a, b) => a[0] - b[0]);
+    const out = new Array(values.length);
+    for (let i = 0; i < order.length;) {
+      let j = i;
+      while (j + 1 < order.length && order[j + 1][0] === order[i][0]) j++;
+      for (let k = i; k <= j; k++) out[order[k][1]] = (i + j) / 2;   // ties share their average rank
+      i = j + 1;
+    }
+    return out;
+  };
+  const a = ranks(pairs.map(p => p[0])), b = ranks(pairs.map(p => p[1]));
+  const ma = mean(a), mb = mean(b);
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < a.length; i++) {
+    num += (a[i] - ma) * (b[i] - mb);
+    da += (a[i] - ma) ** 2;
+    db += (b[i] - mb) ** 2;
+  }
+  return da && db ? num / Math.sqrt(da * db) : null;
+}
+
+function taskSizing(scope, recent, qaDays) {
+  const { done, open } = scope;
+  const broken = done.filter(i => taskCount(i) > 0);
+  if (!broken.length) return null;               // this team doesn't break stories into tasks
+  const sizes   = broken.map(taskCount);
+  const avg     = mean(sizes);
+  const valueOf = i => taskCount(i) || avg;
+  const velocity  = SPRINTS.map((s, idx) => sum(done.filter(i => i.si === idx), valueOf));
+  const remaining = sum(open, valueOf);
+  const fc = forecast(recent.map(i => velocity[i]), remaining);
+  const pointed = broken.filter(i => i.pts != null);
+  return {
+    avg, median: timing(sizes).median, velocity, remaining, forecast: fc,
+    finish: { avg: doneBy(fc.avg, qaDays), low: doneBy(fc.low, qaDays) },
+    brokenDone: broken.length, doneCount: done.length,
+    openUnbroken: open.filter(i => !taskCount(i)).length,
+    agreement: rankCorrelation(pointed.map(i => [taskCount(i), i.pts])), agreementN: pointed.length,
+    // The open stories with the most tasks - the likeliest big ones, pointed or not.
+    biggest: [...open].filter(i => taskCount(i) > 0).sort((a, b) => taskCount(b) - taskCount(a)).slice(0, 5)
+  };
+}
+
+function agreementText(r) {
+  return r >= 0.6 ? 'closely' : r >= 0.3 ? 'loosely' : 'barely';
+}
+
+function taskTile(model) {
+  const t = model.byTasks;
+  if (!t) return tile('By task count', '-', '', 'No closed story was broken into tasks, so stories can\'t be sized by them.');
+  const f = t.finish, fc = t.forecast;
+  const lines = [
+    `${fmt(t.median)} tasks per story (median), ${fmt(fc.velocity)} tasks closed / sprint`,
+    fc.remaining <= 0 ? 'Nothing open' :
+      `${fmt(t.remaining)} tasks of open stories - 85% likely by ${f.low.date ? longDay(f.low.date) : 'no date'}`,
+    `${t.brokenDone} of ${t.doneCount} closed stories had tasks` +
+      (t.openUnbroken ? `; ${t.openUnbroken} open have none yet, counted at ~${fmt(t.avg)}` : '')
+  ];
+  if (t.agreement != null) {
+    lines.push(`Tasks and points agree ${agreementText(t.agreement)} (rank r = ${t.agreement.toFixed(2)}, ${t.agreementN} stories)`);
+  }
+  const value = fc.remaining <= 0 ? 'Nothing open' : f.avg.date ? longDay(f.avg.date) : 'No forecast';
+  if (fc.remaining > 0 && f.avg.date) lines[1] = '50% likely by then - ' + lines[1].replace(' - 85%', ', 85%');
+  const box = tile('By task count', value, '', lines.join('\n'));
+  box.dataset.tip = 'A separate check on the points, not the main forecast: stories sized by how many tasks they have.\n' +
+    'Same method as Likely finish - recent sprints replayed at random, then the usual time with QA.' +
+    (t.biggest.length ? '\n\nOpen stories with the most tasks:\n' +
+      t.biggest.map(i => `#${i.id} ${truncateTitle(i.t)} - ${taskCount(i)} tasks, ${i.pts != null ? fmt(i.pts) + ' pts' : 'unpointed'}`).join('\n') : '');
+  return box;
+}
+const truncateTitle = s => (s || '').length > 48 ? s.slice(0, 47) + '…' : (s || '');
+
 function teamModel(team) {
   const repos    = new Set(team.repos.map(r => r.toLowerCase()));
   const areas    = team.areaPaths.map(a => a.toLowerCase());
@@ -1163,19 +1447,32 @@ function teamModel(team) {
   // either, the best guess is whatever its members are assigned.
   const scoped = areas.length > 0 || prefixes.length > 0;
 
+  // Every PR in the team's repos, its author on the roster or not.
   const prs = STATS.prs.filter(pr => repos.has(pr.r.toLowerCase()));
 
-  // Members as configured, else anyone with a PR in the team's repos (or a
-  // story in its backlog).
+  // Members as configured, else anyone on the roster with a PR in the team's
+  // repos (or work in its backlog).
   let memberIds = team.members;
   if (!memberIds) {
-    const found = new Set(prs.map(pr => pr.p));
-    if (scoped) for (const item of STATS.items) if (item.p >= 0 && owns(item)) found.add(item.p);
+    const found = new Set(prs.map(pr => pr.p).filter(p => p >= 0));
+    if (scoped) for (const item of STATS.items) if (item.w >= 0 && owns(item)) found.add(item.w);
     memberIds = [...found];
   }
   const members = new Set(memberIds);
 
-  const items = STATS.items.filter(item => scoped ? owns(item) : members.has(item.p));
+  // Without area paths or prefixes, the backlog is the members' work, plus
+  // anything linked to a PR in the team's repos - so work by someone who isn't
+  // on the roster (they left, say) still counts towards the team.
+  const linkedHere = item => (item.lk || []).some(id => {
+    const pr = PR_BY_ID.get(id);
+    return !!pr && repos.has(pr.r.toLowerCase());
+  });
+  const belongs = item => {
+    if (members.has(item.w) || linkedHere(item)) return true;
+    const parent = item.k !== 'story' && item.par != null ? ITEMS_BY_ID.get(item.par) : null;
+    return !!parent && (members.has(parent.w) || linkedHere(parent));
+  };
+  const items = STATS.items.filter(item => scoped ? owns(item) : belongs(item));
   const scope = workScope(prs, items);
   const { done, open, unit, avgSize, openValue, velocity } = scope;
 
@@ -1185,17 +1482,36 @@ function teamModel(team) {
   const fc        = forecast(recent.map(i => velocity[i]), remaining);
   const people    = personRows(memberIds, scope, recent);
 
+  // Done means through QA: the developers' finish plus the usual wait there.
+  const qa     = qaWait(items);
+  const qaDays = qa ? qa.median / DAY_MS : 0;
+  const finish = Object.fromEntries(['high', 'avg', 'low'].map(k => [k, doneBy(fc[k], qaDays)]));
+  // With points, the same forecast by story count, as a check on the points.
+  const byCount = unit === 'pts' ? forecast(recent.map(i => scope.closedCount[i]), open.length) : null;
+
+  // Work added per sprint over the forecast's sprints: the forecast assumes
+  // none, so this says how far to trust it.
+  const nowT = TODAY.getTime() + DAY_MS;
+  const fromT = recent.length ? SPRINTS[recent[0]].from.getTime() : nowT;
+  const growth = nowT > fromT
+    ? (scopeAt(scope, nowT) - scopeAt(scope, fromT)) / ((nowT - fromT) / (STATS.sprintDays * DAY_MS)) : 0;
+
   return {
-    team, unit, avgSize, openValue, prs, items, people, done, open, velocity, recent, remaining,
+    team, unit, avgSize, openValue, prs, items, people, done, open, velocity, recent, remaining, scope,
     // The charts start a sprint before the team first closed anything.
     chartFrom:     Math.max(0, first - 1),
     forecast:      fc,
+    qa, qaDays, finish, growth,
+    byTasks:       taskSizing(scope, recent, qaDays),
+    byCount:       byCount && { ...byCount, finish: doneBy(byCount.avg, qaDays) },
     closedCount:   scope.closedCount,
+    pointedDone:   scope.pointedDone,
     doneUnpointed: scope.doneUnpointed,
     contributors:  people.filter(p => p.velocity > 0).length,
     openUnpointed: open.filter(i => i.pts == null).length,
     byPhase:       Object.fromEntries(['notStarted', 'dev'].map(p => [p, sum(open.filter(i => phaseOf(i) === p), openValue)])),
     handedOff:     scope.handedOff,
+    flow:          flowTiming(items),
     cycle:         cycleTiming(items),
     merge:         mergeTiming(prs),
     comments:      commentStats(prs),
@@ -1212,11 +1528,12 @@ function workScope(prs, items) {
   const open      = stories.filter(isWorkLeft);
   const handedOff = stories.filter(i => phaseOf(i) === 'handoff');
 
-  // Points when the work is pointed, a plain story count when it isn't.
-  // An unpointed story counts at the average story size - closed or open
-  // alike, or a team that points only some stories looks slower than it is.
+  // Points when the work is mostly pointed, a plain story count when it isn't:
+  // a forecast built mostly on guessed sizes is a guess. Above the bar, an
+  // unpointed story counts at the average story size - closed or open alike,
+  // or a team that points nearly everything looks slower than it is.
   const pointedDone = done.filter(i => i.pts != null);
-  const unit      = pointedDone.length ? 'pts' : 'stories';
+  const unit      = pointedDone.length && pointedDone.length >= POINTED_SHARE * done.length ? 'pts' : 'stories';
   const avgSize   = pointedDone.length ? mean(pointedDone.map(i => i.pts)) : 1;
   const openValue = i => unit === 'pts' ? (i.pts != null ? i.pts : avgSize) : 1;
   const doneValue = openValue;
@@ -1224,25 +1541,33 @@ function workScope(prs, items) {
 
   return {
     prs, items, stories, done, open, handedOff, unit, avgSize, openValue, bySprint,
+    pointedDone: pointedDone.length,
     doneUnpointed: unit === 'pts' ? done.length - pointedDone.length : 0,
     velocity:    bySprint(done),
     closedCount: SPRINTS.map((s, idx) => done.filter(i => i.si === idx).length),
     closedBugs:  items.filter(i => i.k === 'bug' && phaseOf(i) === 'done'),
     closedTasks: items.filter(i => i.k === 'task' && phaseOf(i) === 'done'),
-    openTasks:   items.filter(i => i.k === 'task' && isWorkLeft(i) && i.rem != null)
+    openTasks:   items.filter(i => i.k === 'task' && isWorkLeft(i) && i.rem != null),
+    // Pieces of work finished per sprint (countsAsWork), whoever did them.
+    workBySprint: workPerSprint(items.filter(countsAsWork.item), prs.filter(countsAsWork.pr))
   };
 }
+
+const workPerSprint = (items, prs) =>
+  SPRINTS.map((s, idx) => items.filter(i => i.si === idx).length + prs.filter(pr => pr.si === idx).length);
 
 const workTotal = w => w.prs + w.stories + w.bugs + w.tasks;
 const byWorkDone = (a, b) => b.workDone - a.workDone || b.points - a.points || a.name.localeCompare(b.name);
 
-/* One row per person, busiest first. "Work done" is everything they finished:
-   completed PRs plus closed stories, bugs and tasks. */
+/* One row per person, busiest first. "Work done" is everything they finished,
+   each piece once (countsAsWork): closed stories and bugs, tasks with no story
+   above them, and PRs no work item links to. Finished items go to whoever did
+   them (workerOf), open ones to their assignee. */
 function personRows(ids, scope, recent) {
   const { prs, done, open, closedBugs, closedTasks, openTasks, openValue, bySprint } = scope;
   return ids.map(id => {
     const myPrs     = prs.filter(pr => pr.p === id);
-    const myDone    = done.filter(i => i.p === id);
+    const myDone    = done.filter(i => i.w === id);
     const myOpen    = open.filter(i => i.p === id);
     const myPointed = myDone.filter(i => i.pts != null);
     const mySprints = bySprint(myDone);
@@ -1252,11 +1577,15 @@ function personRows(ids, scope, recent) {
     const velocity  = mean(myRecent.map(i => mySprints[i]));
     const remaining = sum(myOpen, openValue);
     const prCounts  = Object.fromEntries(PR_STATES.map(s => [s.key, myPrs.filter(pr => pr.s === s.key).length]));
+    const myTasks   = closedTasks.filter(i => i.w === id);
     const work = {
-      prs:     prCounts.completed,
+      prs:     myPrs.filter(countsAsWork.pr).length,
       stories: myDone.length,
-      bugs:    closedBugs.filter(i => i.p === id).length,
-      tasks:   closedTasks.filter(i => i.p === id).length
+      bugs:    closedBugs.filter(i => i.w === id).length,
+      tasks:   myTasks.filter(countsAsWork.item).length,
+      // Finished but already counted through the story or item they belong to.
+      linkedPrs:  prCounts.completed - myPrs.filter(countsAsWork.pr).length,
+      childTasks: myTasks.length - myTasks.filter(countsAsWork.item).length
     };
     return {
       id,
@@ -1272,8 +1601,10 @@ function personRows(ids, scope, recent) {
       remaining,
       workdays:  remaining <= 0 ? 0 : velocity > 0 ? remaining / velocity * SPRINT_WORKDAYS : Infinity,
       taskHours: sum(openTasks.filter(t => t.p === id), t => t.rem),
+      workSprints: workPerSprint(scope.items.filter(i => i.w === id && countsAsWork.item(i)), myPrs.filter(countsAsWork.pr)),
       work,
       workDone:  workTotal(work),
+      flow:      flowTiming(scope.items, id),
       cycle:     cycleTiming(scope.items, id),
       merge:     mergeTiming(prs, id),
       comments:  commentStats(prs, id),
@@ -1298,19 +1629,6 @@ function activityOf(id) {
     days:  Math.round((until - since) / DAY_MS) + 1,
     workdays: Math.max(1, weekdaysBetween(since, new Date(until.getTime() + DAY_MS)))
   };
-}
-
-/* What share of everyone's finished work over the same stretch was theirs. */
-function shareWhileActive(id, act) {
-  if (!act) return null;
-  const from = act.since.toISOString().slice(0, 10), to = act.until.toISOString().slice(0, 10);
-  let mine = 0, all = 0;
-  for (const e of WORK_EVENTS) {
-    if (e.d < from || e.d > to) continue;
-    all++;
-    if (e.p === id) mine++;
-  }
-  return all ? mine / all : null;
 }
 
 /* ---------- chart pieces ---------- */
@@ -1370,7 +1688,7 @@ function velocityChart(model) {
   const { W, H } = CHART;
   const plotW = W - CHART.l - CHART.r, plotH = H - CHART.t - CHART.b;
   const recent = new Set(model.recent);
-  const avg    = model.forecast.rates.avg;
+  const avg    = model.forecast.velocity;
   const from   = model.chartFrom || 0;
   const shown  = SPRINTS.slice(from);
   const scale  = niceScale(Math.max(...model.velocity.slice(from), avg, 1));
@@ -1380,6 +1698,21 @@ function velocityChart(model) {
     `${STATS.sprintDays}-day sprints` + (from > 0 ? ', from the sprint before the first story was closed' : '') +
     '. Solid columns feed the forecast; faded ones are older' +
     (SPRINTS.some(s => !s.complete) ? ', and the palest is the sprint in progress.' : '.'));
+
+  // The headline figure sits with its chart, above the columns it comes from.
+  const fc = model.forecast, k = model.recent.length;
+  const figure = el('div', 'figure', fmt(fc.velocity));
+  figure.appendChild(el('small', null, ` ${model.unit} / sprint (avg)`));
+  const notes = [`Average of the last ${plural(k, 'sprint')} (the solid columns), which ranged ${fmt(fc.min)} - ${fmt(fc.max)}.`];
+  if (model.doneUnpointed) {
+    notes.push(`${model.doneUnpointed} of ${model.done.length} closed stories unpointed, counted at ~${fmt(model.avgSize)} pts each.`);
+  }
+  if (model.unit === 'stories' && model.pointedDone) {
+    notes.push(`Only ${model.pointedDone} of ${model.done.length} closed stories pointed (under ${Math.round(POINTED_SHARE * 100)}%), so counted in stories.`);
+  }
+  box.insertBefore(figure, box.querySelector('.sub'));
+  box.insertBefore(el('div', 'figure-note', notes.join(' ')), box.querySelector('.sub'));
+
   const root = svg('svg', { viewBox: `0 0 ${W} ${H}` });
   yAxis(root, scale, y, CHART.l, W - CHART.r);
 
@@ -1423,9 +1756,16 @@ function velocityChart(model) {
   return box;
 }
 
-/* Burn-up: what has been closed so far, against a flat line for everything
-   closed plus everything still open today, with the forecast running forward
-   from today at the average velocity and inside the slow-fast range. */
+/* The team's scope at time t: everything closed or still open that had been
+   created by then - so the line shows how much work has been added. Items
+   with no created date count from the start. */
+function scopeAt(model, t) {
+  return sum(model.done.filter(i => i.si >= 0).concat(model.open)
+    .filter(i => !i.cr || toDate(i.cr.slice(0, 10)).getTime() < t), model.openValue);
+}
+
+/* Burn-up: what has been closed so far, against the scope as it grew, with
+   the forecast running forward from today - the 50% line inside the 15-85% range. */
 function burnupChart(model) {
   const { W, H } = CHART;
   const plotW = W - CHART.l - CHART.r, plotH = H - CHART.t - CHART.b;
@@ -1455,13 +1795,17 @@ function burnupChart(model) {
   const at   = rate => t => rate > 0 ? Math.min(scope, doneNow + rate * (t - now) / len) : doneNow;
   const hits = rate => rate > 0 ? now + (scope - doneNow) / rate * len : Infinity;
 
+  const growth = model.growth;
   const box = chartBox(`Burn-up and forecast (${model.unit})`,
-    'Scope is what is closed plus the work left today (not stories with QA) - work added later will push the finish out.',
+    'Scope is what is closed plus the work left (not stories with QA), as it stood over time. ' +
+    (growth > 0 ? `It grew by ~${fmt(growth)} ${model.unit} a sprint lately; the forecast assumes it stops, so added work pushes the finish out. `
+                : 'The forecast assumes nothing more is added. ') +
+    'The forecast runs to when the developers are done' + (model.qa ? `; QA usually takes ~${fmtSpan(model.qa.median)} more.` : '.'),
     [
       { label: 'Closed', color: 'var(--series)', line: true },
-      { label: 'Forecast at average velocity', color: 'var(--series)', line: true, opacity: 0.5 },
-      { label: 'Slow to fast range', color: 'var(--series)', wash: true },
-      { label: 'Scope today', color: 'var(--dim)', line: true }
+      { label: 'Forecast, 50% likely', color: 'var(--series)', line: true, opacity: 0.5 },
+      { label: '15-85% likely', color: 'var(--series)', wash: true },
+      { label: 'Scope', color: 'var(--dim)', line: true }
     ]);
   const root = svg('svg', { viewBox: `0 0 ${W} ${H}` });
   yAxis(root, scale, y, CHART.l, W - CHART.r);
@@ -1474,8 +1818,8 @@ function burnupChart(model) {
     const tip = strip.past
       ? `${shortDay(strip.s.from)} - ${shortDay(new Date(strip.t - DAY_MS))}\n${fmt(strip.v)} ${model.unit} closed since ${shortDay(new Date(start))}`
       : `By ${longDay(new Date(strip.t))} (forecast)\n` +
-        `${fmt(at(fc.rates.avg)(strip.t))} of ${fmt(scope)} ${model.unit} at average velocity\n` +
-        `range ${fmt(at(fc.rates.low)(strip.t))} - ${fmt(at(fc.rates.high)(strip.t))}`;
+        `${fmt(at(fc.rates.avg)(strip.t))} of ${fmt(scope)} ${model.unit} on the 50% line\n` +
+        `15-85% range ${fmt(at(fc.rates.low)(strip.t))} - ${fmt(at(fc.rates.high)(strip.t))}`;
     const g = svg('g', { class: 'hit', 'data-tip': tip });
     g.appendChild(svg('rect', { x: x(left), y: CHART.t, width: Math.max(0, x(strip.t) - x(left)), height: plotH }));
     g.appendChild(svg('line', { class: 'xhair', x1: x(strip.t), x2: x(strip.t), y1: CHART.t, y2: CHART.t + plotH }));
@@ -1484,8 +1828,13 @@ function burnupChart(model) {
 
   const noHit = { 'pointer-events': 'none' };
 
-  // Scope and today.
-  root.appendChild(svg('line', { x1: CHART.l, x2: W - CHART.r, y1: y(scope), y2: y(scope), stroke: 'var(--dim)', 'stroke-width': 1, ...noHit }));
+  // Scope as it grew, flat from today; and today.
+  const scopeLine = [{ t: start, v: scopeAt(model, start) }, ...history.slice(1).map(h => ({ t: h.t, v: scopeAt(model, h.t) })),
+                     { t: now, v: scope }, { t: end, v: scope }];
+  root.appendChild(svg('polyline', {
+    points: scopeLine.map(p => `${x(p.t)},${y(Math.min(p.v, scale.top))}`).join(' '),
+    fill: 'none', stroke: 'var(--dim)', 'stroke-width': 1, ...noHit
+  }));
   root.appendChild(svg('text', { x: CHART.l + 4, y: y(scope) - 5, ...noHit }, `scope ${fmt(scope)}`));
   root.appendChild(svg('line', { x1: x(now), x2: x(now), y1: CHART.t, y2: CHART.t + plotH, class: 'grid-line', ...noHit }));
   root.appendChild(svg('text', { x: x(now), y: CHART.t - 4, 'text-anchor': 'middle', ...noHit }, 'today'));
@@ -1529,6 +1878,162 @@ function burnupChart(model) {
 
   box.appendChild(root);
   return box;
+}
+
+/* ---------- work over time ----------
+   Two views of the same numbers, per sprint: stacked columns for the group's
+   peaks and lulls and who made them up, and a heatmap with a row per person
+   for each one's own. Colours can tell about seven people apart, so the
+   columns name the seven who did the most and fold the rest into "Everyone
+   else"; the heatmap has room for everyone. Either shows velocity (stories by
+   whoever did them, in the team's unit) or work done (each finished piece once).
+   Colours: categorical slots 1-7, checked for colour-blind separation and
+   contrast against --panel; the heatmap is one blue ramp, brighter for more. */
+const PERSON_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23', '#9887ef'];
+const OTHERS_COLOR  = '#4d5964';
+const HEAT_RAMP     = ['#0e3d7e', '#1757ac', '#2370cd', '#338ced', '#6aabf1', '#9dc8f7'];
+const WIDE = { W: 1160, l: 38, r: 16, t: 14, b: 26 };
+
+function heatColor(v, max) {
+  const f = Math.min(1, v / max);
+  return HEAT_RAMP[Math.min(HEAT_RAMP.length - 1, Math.floor(f * HEAT_RAMP.length))];
+}
+
+let timelineToggleId = 0;
+function timelineToggle() {
+  const row = el('div', 'legend-row');
+  const name = 'timeline-' + (timelineToggleId++);
+  for (const [key, label] of [['velocity', 'Velocity'], ['work', 'Work done']]) {
+    const lab = el('label', 'opt');
+    const input = document.createElement('input');
+    input.type = 'radio';
+    input.name = name;
+    input.checked = teamState.timeline === key;
+    input.addEventListener('change', () => { teamState.timeline = key; renderStats(); });
+    lab.appendChild(input);
+    lab.appendChild(document.createTextNode(' ' + label));
+    row.appendChild(lab);
+  }
+  return row;
+}
+
+function timelineCharts(rows, velocity, workBySprint, unit, from) {
+  const byWork = teamState.timeline === 'work';
+  const series = p => byWork ? p.workSprints : p.sprints;
+  const totals = byWork ? workBySprint : velocity;
+  const what   = byWork ? 'pieces of work' : unit;
+  const metric = byWork ? 'work done' : `velocity (${unit})`;
+  const shown  = SPRINTS.map((s, i) => i).slice(from);
+  if (!shown.length) return [];
+  const range = s => `${shortDay(s.from)} - ${shortDay(s.last)}${s.complete ? '' : ' (in progress)'}`;
+
+  // The seven who did the most overall keep a colour, in the table's order -
+  // which doesn't depend on the measure, so nobody's colour changes with it.
+  const active = rows.filter(p => p.workDone > 0 || p.points > 0);
+  const named  = active.slice(0, PERSON_COLORS.length).map((p, i) => ({ p, color: PERSON_COLORS[i] }));
+  // Everyone else: the rest of the roster and people not on it, so the
+  // columns add up to the group's own total.
+  const others = shown.map(i => Math.max(0, totals[i] - sum(named, n => series(n.p)[i])));
+
+  // --- stacked columns ---
+  const { W, l, r, t, b } = WIDE, H = 240;
+  const plotW = W - l - r, plotH = H - t - b;
+  const scale = niceScale(Math.max(1, ...shown.map(i => totals[i])));
+  const y = v => t + plotH - (v / scale.top) * plotH;
+  const band = plotW / shown.length, barW = Math.min(34, band * 0.66), labelEvery = Math.ceil(52 / band);
+
+  const legend = named.map(n => ({ label: n.p.name, color: n.color }));
+  if (others.some(v => v > 0)) legend.push({ label: 'Everyone else, incl. people not on the roster', color: OTHERS_COLOR });
+  const box = chartBox(`Work over time - ${metric} per sprint, by person`,
+    `Each column is everything finished in a ${STATS.sprintDays}-day sprint, split by who did it. ` +
+    (byWork ? 'Work done counts each finished piece once: stories, bugs, tasks with no story above them, and PRs no item links to. '
+            : 'Velocity counts closed stories in the team\'s unit, credited to whoever did them. ') +
+    'Hover a column for everyone\'s part.', legend);
+  box.style.gridColumn = '1 / -1';
+  box.insertBefore(timelineToggle(), box.querySelector('.legend-row'));
+  const root = svg('svg', { viewBox: `0 0 ${W} ${H}` });
+  yAxis(root, scale, y, l, W - r);
+
+  shown.forEach((i, j) => {
+    const s = SPRINTS[i], x0 = l + j * band, xb = x0 + (band - barW) / 2;
+    const parts = named.map(n => ({ label: n.p.name, color: n.color, v: series(n.p)[i] }))
+      .concat([{ label: 'Everyone else', color: OTHERS_COLOR, v: others[j] }])
+      .filter(part => part.v > 0);
+    const tip = `${range(s)}\n${fmt(totals[i])} ${what} in all` +
+      (parts.length ? '\n' + [...parts].sort((a, c) => c.v - a.v).map(part => `${part.label}: ${fmt(part.v)}`).join('\n') : '');
+    const g = svg('g', { class: 'hit', 'data-tip': tip });
+    g.appendChild(svg('rect', { x: x0, y: t, width: band, height: plotH }));
+    let base = 0;
+    parts.forEach((part, k) => {
+      const y1 = y(base + part.v), y0 = y(base);
+      // A 2px surface gap between stacked segments; the top one gets the rounded cap.
+      const h = Math.max(0.5, y0 - y1 - (k > 0 ? 2 : 0));
+      const attrs = { fill: part.color, 'fill-opacity': s.complete ? 1 : 0.45 };
+      // Paths, not rects: .hit rect is the invisible hover strip.
+      g.appendChild(svg('path', {
+        d: k === parts.length - 1 ? columnPath(xb, y1, barW, h) : `M${xb},${y1}h${barW}v${h}h${-barW}Z`, ...attrs
+      }));
+      base += part.v;
+    });
+    root.appendChild(g);
+    if ((shown.length - 1 - j) % labelEvery === 0) {
+      root.appendChild(svg('text', { x: x0 + band / 2, y: H - 8, 'text-anchor': 'middle' }, s.complete ? shortDay(s.from) : 'now'));
+    }
+  });
+  box.appendChild(root);
+
+  // --- heatmap: one row per person ---
+  const people = rows.filter(p => p.act);
+  const heatBox = chartBox(`Each person over time - ${metric} per sprint`,
+    'Brighter is more. A dark cell is a sprint with nothing finished; a blank one is before the person\'s first activity here, ' +
+    'so it isn\'t a lull. ' + (byWork ? 'Bugs, tasks and PRs count here, so a lull in velocity may not be a lull in work.'
+                                      : 'Only stories count here: switch to Work done to include bugs, tasks and PRs.'));
+  heatBox.style.gridColumn = '1 / -1';
+  heatBox.insertBefore(timelineToggle(), heatBox.querySelector('.sub').nextSibling);
+  if (!people.length) {
+    heatBox.appendChild(el('div', 'sub', 'Nobody active in this window.'));
+    return [box, heatBox];
+  }
+
+  const label = 170, rowH = 18, gap = 2, top = 4;
+  const HH = top + people.length * rowH + 22;
+  const cellW = (W - label - r) / shown.length;
+  const max = Math.max(1, ...people.flatMap(p => shown.map(i => series(p)[i])));
+  const heat = svg('svg', { viewBox: `0 0 ${W} ${HH}` });
+  people.forEach((p, row) => {
+    const yy = top + row * rowH;
+    const name = p.name.length > 26 ? p.name.slice(0, 25) + '…' : p.name;
+    heat.appendChild(svg('text', { x: label - 8, y: yy + rowH / 2 + 3.5, 'text-anchor': 'end' }, name));
+    shown.forEach((i, j) => {
+      const s = SPRINTS[i];
+      if (s.to.getTime() <= p.act.since.getTime()) return;     // before they were here
+      const v = series(p)[i];
+      const g = svg('g', { 'data-tip': `${p.name}\n${range(s)}\n${fmt(v)} ${what}` });
+      g.appendChild(svg('rect', {
+        x: label + j * cellW + gap / 2, y: yy + gap / 2, width: Math.max(1, cellW - gap), height: rowH - gap, rx: 2,
+        fill: v > 0 ? heatColor(v, max) : 'var(--panel-2)', stroke: v > 0 ? 'none' : 'var(--line)',
+        'fill-opacity': s.complete ? 1 : 0.5
+      }));
+      heat.appendChild(g);
+    });
+  });
+  const ly = top + people.length * rowH + 14, every = Math.ceil(52 / cellW);
+  shown.forEach((i, j) => {
+    if ((shown.length - 1 - j) % every !== 0) return;
+    const s = SPRINTS[i];
+    heat.appendChild(svg('text', { x: label + j * cellW + cellW / 2, y: ly, 'text-anchor': 'middle' }, s.complete ? shortDay(s.from) : 'now'));
+  });
+
+  // Scale key: the ramp, from a little to the most anyone finished in one sprint.
+  const key = el('div', 'legend-row');
+  const ramp = el('span');
+  ramp.appendChild(document.createTextNode('little'));
+  for (const c of HEAT_RAMP) { const k = el('i', 'key'); k.style.background = c; ramp.appendChild(k); }
+  ramp.appendChild(document.createTextNode(`${fmt(max)} ${what} in a sprint`));
+  key.appendChild(ramp);
+  heatBox.appendChild(key);
+  heatBox.appendChild(heat);
+  return [box, heatBox];
 }
 
 function sparkline(values, max) {
@@ -1590,19 +2095,21 @@ function linkTo(query, cls, text) {
 }
 
 /* One 100% bar per kind - stories, bugs, tasks - split by state. */
-function breakdownChart(items, sub) {
+function breakdownChart(allItems, sub) {
+  const items = allItems.filter(i => i.k === 'story' || i.k === 'bug');
   const present = STATES.filter(s => items.some(i => i.s === s.name));
-  const box = chartBox('Stories, bugs and tasks by state', sub + ' Click a segment or count to open those items in Azure DevOps.',
+  const box = chartBox('Stories and bugs by state', sub + ' Click a segment or count to open those items in Azure DevOps.',
     present.map(s => ({ label: s.name, color: s.color })));
   box.classList.add('wide');
 
   for (const kind of KINDS) {
-    const list = items.filter(i => i.k === kind.key);
-    const row = el('div', 'brow');
+    const list = items.filter(i => kind.keys.includes(i.k));
+    const row = el('div', 'brow' + (kind.total ? ' btotal' : ''));
     row.appendChild(el('div', 'blabel', kind.label));
     const all = adoQuery(list);
     const count = row.appendChild(linkTo(all, 'bcount', list.length));
-    if (all) count.dataset.tip = `All ${list.length} ${kind.label.toLowerCase()}\n${all.note}`;
+    const what = kind.total ? 'stories and bugs' : kind.label.toLowerCase();
+    if (all) count.dataset.tip = `All ${list.length} ${what}\n${all.note}`;
     const bar = el('div', 'bbar');
     const parts = [];
     for (const state of present) {
@@ -1637,15 +2144,38 @@ function tile(label, value, unit, sub, lead) {
   return box;
 }
 
-function finishText(fc) {
-  if (fc.remaining <= 0) return { value: 'Nothing open', sub: '' };
-  if (!fc.avg.date) return { value: 'No forecast', sub: 'nothing closed in the forecast sprints' };
-  const slow = fc.low.date ? longDay(fc.low.date) : 'never at the slow pace';
-  return {
-    value: longDay(fc.avg.date),
-    sub: `~${fmt(Math.ceil(fc.avg.workdays))} working days from today (${fmt(fc.avg.sprints)} sprints)\n` +
-         `range ${shortDay(fc.high.date)} - ${slow}`
-  };
+/* Done, through QA: 50% likely by the date shown, 85% by the later one. */
+function finishText(model) {
+  const fc = model.forecast, f = model.finish;
+  if (fc.remaining <= 0) {
+    return model.handedOff.length
+      ? { value: 'With QA', sub: `Nothing left in development; ${plural(model.handedOff.length, 'story')} with QA` +
+          (model.qa ? `, usually ~${fmtSpan(model.qa.median)} there` : '') }
+      : { value: 'Nothing open', sub: '' };
+  }
+  if (!f.avg.date) return { value: 'No forecast', sub: 'nothing closed in the forecast sprints' };
+  const lines = [
+    `50% likely by then - 85% likely by ${f.low.date ? longDay(f.low.date) : 'no date: too little closed lately'}`,
+    `~${fmt(Math.ceil(f.avg.workdays))} working days from today`,
+    model.qa
+      ? `Developers done ~${shortDay(fc.avg.date)}, then ~${fmtSpan(model.qa.median)} with QA (median)`
+      : 'When the developers are done - no time with QA seen'
+  ];
+  if (model.byCount && model.byCount.finish.date) {
+    lines.push(`Counting stories instead of points: ${longDay(model.byCount.finish.date)}`);
+  }
+  return { value: longDay(f.avg.date), sub: lines.join('\n') };
+}
+
+/* Rolling sprints split real sprints in two, making velocity jumpy and the range wide. */
+function anchorWarning() {
+  if (STATS.anchor) return null;
+  const note = el('p', 'note');
+  note.innerHTML = `<b>Sprints here are ${STATS.sprintDays}-day periods ending today, not your real sprints.</b> ` +
+    `Work tends to close at the end of a sprint, so these periods catch two sprint ends one time and none the next: ` +
+    `velocity looks jumpier than it is and the forecast's range wider. Set <b>A sprint's first day</b> in Settings ` +
+    `(<code>stats.sprintAnchorDate</code>) to line them up.`;
+  return note;
 }
 
 function renderTeamSection(model, index) {
@@ -1663,11 +2193,6 @@ function renderTeamSection(model, index) {
 
   const k = model.recent.length;
   const tiles = el('div', 'tiles');
-  tiles.appendChild(tile('Velocity', fmt(fc.rates.avg), `${unit} / sprint`,
-    `last ${plural(k, 'sprint')} - slow ${fmt(fc.rates.low)}, fast ${fmt(fc.rates.high)}` +
-    (model.doneUnpointed
-      ? `\n${model.doneUnpointed} of ${model.done.length} closed stories unpointed, counted at ~${fmt(model.avgSize)} pts each` : '')));
-
   const unpointed = unit === 'pts' && model.openUnpointed
     ? `\n${model.openUnpointed} unpointed, counted at ~${fmt(model.avgSize)} pts each` : '';
   const qa = model.handedOff.length
@@ -1675,38 +2200,49 @@ function renderTeamSection(model, index) {
       `in ${handedOffNames(model.handedOff)}, with QA` : '';
   tiles.appendChild(tile('Open work', fmt(model.remaining), unit,
     `${plural(model.open.length, 'story')}: ${fmt(model.byPhase.notStarted)} not started, ` +
-    `${fmt(model.byPhase.dev)} in development${unpointed}${qa}`));
+    `${fmt(model.byPhase.dev)} in development${unpointed}${qa}` +
+    (model.growth > 0 ? `\nGrowing ~${fmt(model.growth)} ${unit} a sprint lately - the forecast assumes it stops` : '')));
 
-  const finish = finishText(fc);
-  tiles.appendChild(tile('Likely finish', finish.value, '', finish.sub, true));
-
-  // Total effort, not calendar time: the team works these days side by side.
+  const finish = finishText(model);
+  // Effort left is the same forecast as total effort rather than a date: the
+  // team works these days side by side, so it's person-days, not calendar time.
   const devDays = fc.avg.workdays * model.contributors;
   const people  = `${model.contributors} ${model.contributors === 1 ? 'person' : 'people'}`;
-  tiles.appendChild(tile('Effort left', isFinite(devDays) && model.contributors ? fmt(Math.ceil(devDays)) : '-', 'person-days',
-    isFinite(fc.avg.workdays) && fc.remaining > 0
-      ? `~${fmt(Math.ceil(fc.avg.workdays))} working days × ${people} closing work.\nCombined effort, not calendar time - see Likely finish.`
-      : `${people} closing work at the current pace`));
+  const effort  = isFinite(devDays) && model.contributors && fc.remaining > 0
+    ? `\nEffort left: ~${fmt(Math.ceil(devDays))} person-days (~${fmt(Math.ceil(fc.avg.workdays))} working days × ${people} closing work) - combined effort, not calendar time`
+    : '';
+  tiles.appendChild(tile('Likely finish', finish.value, '', finish.sub + effort, true));
+
+  tiles.appendChild(taskTile(model));
 
   if (model.taskHours > 0) {
     tiles.appendChild(tile('Task estimates', fmt(model.taskHours), 'h left',
       `~${fmt(Math.ceil(model.taskHours / STATS.hoursPerDay))} dev-days at ${STATS.hoursPerDay} h/day, from Remaining Work on open tasks`));
   }
 
-  const prCount = s => model.prs.filter(pr => pr.s === s).length;
-  tiles.appendChild(tile('Pull requests', fmt(prCount('active') + prCount('draft')), 'open',
-    `${prCount('draft')} drafts - ${prCount('completed')} completed, ${prCount('abandoned')} abandoned since ${longDay(toDate(STATS.from))}`));
+  const flow = model.flow;
+  tiles.appendChild(tile('Cycle time', flow.cycle ? fmtSpan(flow.cycle.median) : '-', flow.cycle ? 'median' : '',
+    flow.cycle
+      ? `${spanSummary(flow.cycle)}\nOf the average: ${fmtSpan(flow.cycle.dev)} in development, ${fmtSpan(flow.cycle.qa)} with QA` +
+        (flow.cycle.other >= 3600000 ? `, ${fmtSpan(flow.cycle.other)} elsewhere` : '') +
+        `\n${countOf(flow.cycle.n, 'story or bug')}, first In Progress to closed` +
+        (flow.unstarted ? `\n${fmt(flow.unstarted)} closed without going In Progress aren't timed` : '')
+      : `No story or bug went from In Progress to closed since ${longDay(toDate(STATS.from))}`));
+  tiles.appendChild(tile('Lead time', flow.lead ? fmtSpan(flow.lead.median) : '-', flow.lead ? 'median' : '',
+    flow.lead
+      ? `${spanSummary(flow.lead)}\n${countOf(flow.lead.n, 'story or bug')}, created to closed - backlog wait included`
+      : `No story or bug closed since ${longDay(toDate(STATS.from))}`));
 
   const cycle = model.cycle;
   tiles.appendChild(tile('Active to PR', cycle && cycle.n ? fmtSpan(cycle.median) : '-', cycle && cycle.n ? 'median' : '',
     (cycle && cycle.n
-      ? `${spanSummary(cycle)}\n${countOf(cycle.n, 'story or bug')}, first In Progress state to first linked PR opened, weekends left out`
+      ? `${spanSummary(cycle)}\n${countOf(cycle.n, 'story or bug')}, first In Progress state to first linked PR opened, weekends and holidays left out`
       : `No story or bug went from an In Progress state to a linked PR since ${longDay(toDate(STATS.from))}`) +
     (cycle && coverageText(cycle) ? `\n${coverageText(cycle)}` : '')));
   const merge = model.merge;
   tiles.appendChild(tile('Time to merge', merge ? fmtSpan(merge.median) : '-', merge ? 'median' : '',
     merge
-      ? `${spanSummary(merge)}\n${plural(merge.n, 'completed PR')}, opened to completed, weekends left out`
+      ? `${spanSummary(merge)}\n${plural(merge.n, 'completed PR')}, opened to completed, weekends and holidays left out`
       : `No PR completed since ${longDay(toDate(STATS.from))}`));
   const comments = model.comments;
   tiles.appendChild(tile('PR comments', comments ? fmt(comments.median) : '-', comments ? 'median / PR' : '',
@@ -1715,13 +2251,16 @@ function renderTeamSection(model, index) {
         `${plural(comments.n, 'completed PR')}; Azure DevOps' own notes aren't counted`
       : `No PR completed since ${longDay(toDate(STATS.from))}`));
   section.appendChild(tiles);
+  const warning = anchorWarning();
+  if (warning) section.appendChild(warning);
 
   const charts = el('div', 'charts');
   charts.appendChild(velocityChart(model));
   charts.appendChild(burnupChart(model));
   charts.appendChild(breakdownChart(model.items,
-    `Everything in this team's backlog: open now, plus closed since ${longDay(toDate(STATS.from))}, in workflow order. ` +
+    `This team's stories and bugs - open now, plus closed since ${longDay(toDate(STATS.from))} - in workflow order: all of them, then each kind. ` +
     `Only ${devStateNames(model.items) || 'not-started and in-development states'} count as work left. Hover a segment for its count.`));
+  for (const chart of timelineCharts(model.people, model.velocity, model.scope.workBySprint, unit, model.chartFrom)) charts.appendChild(chart);
   section.appendChild(charts);
 
   section.appendChild(el('h3', null, 'MEMBERS - MOST WORK DONE FIRST'));
@@ -1730,22 +2269,35 @@ function renderTeamSection(model, index) {
 
   const note = el('p', 'note');
   note.innerHTML =
-    `<b>How this is worked out.</b> Velocity is ${unit === 'pts' ? 'story points' : 'stories (nothing here is pointed)'} ` +
-    `closed per ${STATS.sprintDays}-day sprint, averaged over the last ${plural(k, 'sprint')} since the team first closed a story; ` +
-    `the range uses the slower and faster halves of those sprints. Only stories count - bugs, tasks and features never add points. ` +
-    (unit === 'pts' ? `A story without points counts at the average story size (~${fmt(model.avgSize)} pts), whether it's closed or open. ` : '') +
+    `<b>How this is worked out.</b> Velocity is ${unit === 'pts' ? 'story points' : 'stories'} ` +
+    `closed per ${STATS.sprintDays}-day sprint, averaged over the last ${plural(k, 'sprint')} since the team first closed a story. ` +
+    `Only stories count - bugs, tasks and features never add points. ` +
+    `Points are used only when at least ${Math.round(POINTED_SHARE * 100)}% of closed stories carry them; ` +
+    (unit === 'pts' ? `then a story without points counts at the average story size (~${fmt(model.avgSize)} pts), whether it's closed or open. ` : 'otherwise stories are counted. ') +
     `Open work is the stories still with the developers - not started or in development (${devStateNames(model.items)}); ` +
     `stories in ${(STATS.handedOffStates || []).join(' / ') || 'a handed-off state'} are with QA and aren't counted, nor are done ones. ` +
-    `Open work divided by velocity gives the sprints left, and so the likely finish. ` +
-    `Effort left multiplies those working days by the people currently closing work: it is combined effort in person-days, ` +
+    `<b>Likely finish</b> replays the recent sprints at random, thousands of times, until the open work is done: ` +
+    `half the runs finish by the date shown and 85% by the later one. That gives when the developers are done; ` +
+    `the median time stories have spent with QA is added on top. It assumes no more work is added - the burn-up shows how fast scope has grown. ` +
+    `<b>By task count</b> sizes stories by how many tasks they were broken into instead of their points, and forecasts the same way - ` +
+    `a separate check, not the forecast. Its agreement figure is a rank correlation between tasks and points on stories that have both. ` +
+    `Effort left multiplies the developers' working days by the people currently closing work: it is combined effort in person-days, ` +
     `not how long it will take. A person's "days to clear" is their own open work at their own pace. ` +
-    `Work done counts completed PRs plus closed stories, bugs and tasks. ` +
+    `A finished story or bug is credited to whoever had it when it first went In Progress (else its PR's author), ` +
+    `not whoever closed it. Work done counts each piece once: closed stories and bugs, tasks with no story above them, ` +
+    `and completed PRs no work item links to. Per-person figures describe what happened; they aren't targets, ` +
+    `and over a few sprints they're noisy. ` +
+    `<b>Cycle time</b> runs from a story or bug first going In Progress to its final close - start again if it was sent back to the backlog - ` +
+    `split into time in development, with QA and elsewhere, using averages so the parts add up. ` +
+    `<b>Lead time</b> runs from its creation to its final close, so it includes the wait in the backlog. ` +
+    `Both are credited to whoever did the work. ` +
     `<b>Active to PR</b> runs from a story or bug first entering any state Azure DevOps files under In Progress ` +
     `(here ${activeNames()}) to the first pull request linked to it being opened, credited to the PR's author. ` +
     `It doesn't depend on how a team names or uses its board states, so it compares fairly across teams - ` +
     `but only items with a linked PR can be timed, so check how many were. ` +
     `<b>Time to merge</b> runs from a PR being opened to it being completed, credited to its author, draft time included. ` +
-    `Both leave weekends out and count what finished since ${longDay(toDate(STATS.from))}; tasks aren't timed. ` +
+    `A PR opened before the card moved counts as zero. ` +
+    `Both leave weekends and holidays out and count what finished since ${longDay(toDate(STATS.from))}; tasks aren't timed. ` +
     `Each shows the median, which one stuck item can't drag about, with the average and 85th percentile alongside. ` +
     `<b>PR comments</b> counts people's comments on each PR completed in that time - not Azure DevOps' own notes such as votes ` +
     `and pushes - with the reviewers' share being everyone's but the PR author's. ` +
@@ -1755,10 +2307,10 @@ function renderTeamSection(model, index) {
          (team.titlePrefixes || []).length ? `titled ${team.titlePrefixes.map(p => `"${p} - ..."`).join(' or ')}` : '']
           .filter(Boolean).join(' or ') +
         ', assigned or not; tasks and bugs go with their story. '
-      : 'The backlog is the open work assigned to these members, so unassigned stories aren\'t counted. ' +
-        'Add <code>titlePrefixes</code> or <code>areaPaths</code> to this team to include them. ') +
-    (team.members ? '' : 'Members are everyone with a PR in these repos since the stats window began. ') +
-    'PR counts cover PRs opened in these repos since then, plus any still open.';
+      : 'The backlog is the work these members did or hold, plus anything linked to a PR in these repos; ' +
+        'other unassigned stories aren\'t counted. Add <code>titlePrefixes</code> or <code>areaPaths</code> to this team to include them. ') +
+    (team.members ? '' : 'Members are everyone on the roster with a PR in these repos since the stats window began. ') +
+    'PR counts, timings and comments cover every PR opened in these repos since then, plus any still open - whoever wrote it.';
   section.appendChild(note);
   return section;
 }
@@ -1860,15 +2412,18 @@ function personTable(rows, unit, opts = {}) {
   const kind = opts.activity ? 'people' : 'members';
   const table = el('table', 'members t-' + kind);
   const head = el('tr');
+  // The team tables carry what's still open; the People tab is about what got done.
+  const openWork = !opts.activity;
   const columns = [['Person', 'who', 'person']];
-  if (opts.activity) columns.push(['Teams', 'who', 'teams'], ['First active', null, 'first'], ['Last active', null, 'last'], ['Days active', null, 'days']);
-  columns.push(['Work done', 'who', 'work']);
-  if (opts.activity) columns.push(['Pace / sprint', null, 'pace'], ['Share while active', null, 'share']);
-  columns.push(['Pull requests', 'who', 'prs'], ['Open drafts', null, 'drafts'], ['Time to merge', null, 'merge'], ['Active to PR', null, 'cycle'],
-    ['Comments / PR', null, 'comments'], ['Stories closed', null, 'stories'], ['Points closed', null, 'points'],
-    ['Avg pts / story', null, 'avgpts'], [`Velocity (${unit} / sprint)`, 'who', 'velocity'], ['Open stories', null, 'open'], [`Open ${unit}`, null, 'openwork']);
-  if (opts.daysToClear) columns.push(['Days to clear', null, 'clear']);
-  columns.push(['Task hrs left', null, 'taskhrs']);
+  if (opts.activity) columns.push(['Teams', 'who', 'teams'], ['First active', null, 'first'], ['Last active', null, 'last'], ['Days active (span)', null, 'days']);
+  columns.push(['Work done (total)', 'who', 'work'], ['Pull requests (total)', 'who', 'prs']);
+  if (openWork) columns.push(['Open drafts (now)', null, 'drafts']);
+  columns.push(['Cycle time (median)', null, 'cycletime'], ['Lead time (median)', null, 'leadtime'], ['Time to merge (median)', null, 'merge'],
+    ['Active to PR (median)', null, 'cycle'], ['Comments / PR (median)', null, 'comments'], ['Stories closed (total)', null, 'stories'],
+    ['Points closed (total)', null, 'points'], ['Points / story (avg)', null, 'avgpts'], [`Velocity (${unit} / sprint, avg)`, 'who', 'velocity']);
+  if (openWork) columns.push(['Open stories (now)', null, 'open'], [`Open work (${unit}, now)`, null, 'openwork']);
+  if (opts.daysToClear) columns.push(['Days to clear (at avg velocity)', null, 'clear']);
+  if (openWork) columns.push(['Task hrs left (now)', null, 'taskhrs']);
   columns.forEach(([label, cls]) => head.appendChild(el('th', cls || null, label)));
   const thead = el('thead'); thead.appendChild(head); table.appendChild(thead);
 
@@ -1910,17 +2465,12 @@ function personTable(rows, unit, opts = {}) {
     const parts = [[w.prs, 'PR'], [w.stories, 'story'], [w.bugs, 'bug'], [w.tasks, 'task']]
       .filter(([n]) => n).map(([n, word]) => plural(n, word));
     workCell.appendChild(el('div', 'caption', parts.length ? parts.join(' · ') : 'nothing finished'));
-    workCell.dataset.tip = `Completed PRs: ${w.prs}\nStories closed: ${w.stories}\nBugs closed: ${w.bugs}\nTasks closed: ${w.tasks}`;
+    workCell.dataset.tip = `Stories closed: ${w.stories}\nBugs closed: ${w.bugs}\n` +
+      `Tasks with no story above them: ${w.tasks}\nCompleted PRs no work item links to: ${w.prs}` +
+      (w.childTasks || w.linkedPrs
+        ? `\nAlso finished, counted through their story or item: ${[w.childTasks ? plural(w.childTasks, 'task') : '', w.linkedPrs ? plural(w.linkedPrs, 'linked PR') : ''].filter(Boolean).join(', ')}`
+        : '');
     tr.appendChild(workCell);
-
-    if (opts.activity) {
-      const pace = act ? p.workDone / Math.max(1, act.workdays / SPRINT_WORKDAYS) : null;
-      num(tr, pace, pace == null ? '-' : fmt(pace),
-        act ? `${fmt(p.workDone)} finished over ${fmt(act.workdays)} working days active\n= ${fmt(pace)} per ${STATS.sprintDays}-day sprint` : null);
-      const share = shareWhileActive(p.id, act);
-      num(tr, share, share == null ? '-' : Math.round(share * 100) + '%',
-        share == null ? null : `${Math.round(share * 100)}% of all work finished by anyone\nbetween ${longDay(act.since)} and ${longDay(act.until)}`);
-    }
 
     // PRs: bar length is volume against the busiest person, segments are outcomes.
     const prCell = el('td', 'stackcell');
@@ -1952,8 +2502,10 @@ function personTable(rows, unit, opts = {}) {
     }
     tr.appendChild(prCell);
 
-    num(tr, p.prs.draft);
+    if (openWork) num(tr, p.prs.draft);
     const spanCell = (t, tip) => num(tr, t && t.n ? t.n : 0, t && t.n ? fmtSpan(t.median) : '-', tip);
+    spanCell(p.flow.cycle, cycleTimeTip(p.flow));
+    spanCell(p.flow.lead, leadTimeTip(p.flow));
     spanCell(p.merge, mergeTip(p.merge));
     spanCell(p.cycle, cycleTip(p.cycle));
     num(tr, p.comments ? p.comments.n : 0, p.comments ? fmt(p.comments.median) : '-', commentTip(p.comments));
@@ -1977,10 +2529,12 @@ function personTable(rows, unit, opts = {}) {
       .filter(Boolean).join('\n');
     tr.appendChild(velCell);
 
-    num(tr, p.open);
-    num(tr, p.remaining);
+    if (openWork) {
+      num(tr, p.open);
+      num(tr, p.remaining);
+    }
     if (opts.daysToClear) num(tr, p.workdays, p.remaining <= 0 ? '-' : isFinite(p.workdays) ? fmt(Math.ceil(p.workdays)) : 'no pace yet');
-    num(tr, p.taskHours);
+    if (openWork) num(tr, p.taskHours);
     body.appendChild(tr);
   }
   table.appendChild(body);
@@ -2000,10 +2554,10 @@ function renderTeamOverview(models) {
 
   const table = el('table', 't-overview');
   const head = el('tr');
-  const columns = [['Team', 'who', 'team'], ['Members', null, 'members'], ['Velocity / sprint', null, 'velocity'], ['Open work', null, 'openwork'],
-    ['Working days left', null, 'daysleft'], ['Likely finish', null, 'finish'], ['Fast - slow', null, 'range'], ['Open PRs', null, 'openprs'],
-    ['Drafts', null, 'drafts'], ['Active to PR (median / 85th)', null, 'cycle'], ['Time to merge (median / 85th)', null, 'merge'],
-    ['PR-linked', null, 'linked'], ['Comments / PR (median / avg)', null, 'comments']];
+  const columns = [['Team', 'who', 'team'], ['Members', null, 'members'], ['Velocity / sprint (avg)', null, 'velocity'], ['Open work (now)', null, 'openwork'],
+    ['Working days left (50%)', null, 'daysleft'], ['Likely finish (50%)', null, 'finish'], ['85% likely by', null, 'range'], ['By task count (50%)', null, 'bytasks'],
+    ['Cycle time (median / 85th)', null, 'cycletime'], ['Lead time (median / 85th)', null, 'leadtime'], ['Active to PR (median / 85th)', null, 'cycle'], ['Time to merge (median / 85th)', null, 'merge'],
+    ['PR-linked (%)', null, 'linked'], ['Comments / PR (median / avg)', null, 'comments']];
   columns.forEach(([label, cls]) => head.appendChild(el('th', cls || null, label)));
   const thead = el('thead'); thead.appendChild(head); table.appendChild(thead);
 
@@ -2015,22 +2569,26 @@ function renderTeamOverview(models) {
     who.appendChild(teamLink(model.team.name, index));
     tr.appendChild(who);
     tr.appendChild(el('td', null, model.people.length));
-    tr.appendChild(el('td', null, `${fmt(fc.rates.avg)} ${model.unit}`));
+    const f = model.finish;
+    tr.appendChild(el('td', null, `${fmt(fc.velocity)} ${model.unit}`));
     tr.appendChild(el('td', null, `${fmt(model.remaining)} ${model.unit}`));
-    tr.appendChild(el('td', null, fc.remaining <= 0 ? '-' : isFinite(fc.avg.workdays) ? fmt(Math.ceil(fc.avg.workdays)) : 'no pace yet'));
-    tr.appendChild(el('td', null, fc.avg.date ? longDay(fc.avg.date) : '-'));
-    tr.appendChild(el('td', null, fc.high.date && fc.remaining > 0
-      ? `${shortDay(fc.high.date)} - ${fc.low.date ? shortDay(fc.low.date) : '?'}` : '-'));
-    const prs = s => model.prs.filter(pr => pr.s === s).length;
-    tr.appendChild(el('td', null, prs('active') + prs('draft')));
-    tr.appendChild(el('td', null, prs('draft')));
-    for (const [t, tip] of [[model.cycle, cycleTip(model.cycle)], [model.merge, mergeTip(model.merge)]]) {
+    tr.appendChild(el('td', null, fc.remaining <= 0 ? '-' : isFinite(f.avg.workdays) ? fmt(Math.ceil(f.avg.workdays)) : 'no pace yet'));
+    const finishCell = tr.appendChild(el('td', null, fc.remaining > 0 && f.avg.date ? longDay(f.avg.date) : '-'));
+    if (fc.remaining > 0 && f.avg.date) finishCell.dataset.tip = finishText(model).sub;
+    tr.appendChild(el('td', null, fc.remaining > 0 && f.low.date ? longDay(f.low.date) : '-'));
+    const bt = model.byTasks;
+    const btCell = tr.appendChild(el('td', bt && bt.forecast.remaining > 0 && bt.finish.avg.date ? null : 'zero',
+      bt && bt.forecast.remaining > 0 && bt.finish.avg.date ? longDay(bt.finish.avg.date) : '-'));
+    if (bt) btCell.dataset.tip = `Stories sized by their task count - a check on the points, not the forecast.\n` +
+      `${fmt(bt.median)} tasks per story (median)` + (bt.agreement != null ? `; tasks and points agree ${agreementText(bt.agreement)} (r = ${bt.agreement.toFixed(2)})` : '');
+    for (const [t, tip] of [[model.flow.cycle, cycleTimeTip(model.flow)], [model.flow.lead, leadTimeTip(model.flow)],
+                            [model.cycle, cycleTip(model.cycle)], [model.merge, mergeTip(model.merge)]]) {
       const timed = t && t.n;
       const td = tr.appendChild(el('td', timed ? null : 'zero', timed ? `${fmtSpan(t.median)} / ${fmtSpan(t.p85)}` : '-'));
       if (tip) td.dataset.tip = tip;
     }
     if (model.cycle) {
-      const covered = model.cycle.n + model.cycle.late + model.cycle.nolink;
+      const covered = model.cycle.n + model.cycle.nolink;
       const pct = Math.round(100 * model.cycle.n / covered);
       const td = tr.appendChild(el('td', pct >= 70 ? null : 'zero', `${pct}%`));
       td.dataset.tip = cycleTip(model.cycle) + '\nUnder ~70% and the team mostly doesn\'t link PRs, so its figure isn\'t comparable.';
@@ -2047,6 +2605,8 @@ function renderTeamOverview(models) {
   const wrap = el('div', 'scroll-x');
   wrap.appendChild(table);
   box.appendChild(wrap);
+  const warning = anchorWarning();
+  if (warning) box.appendChild(warning);
   return box;
 }
 
@@ -2124,48 +2684,140 @@ function renderPeople() {
 
   view.appendChild(el('h3', null,
     `EVERYONE - ALL TEAMS AND REPOS SINCE ${longDay(toDate(STATS.from)).toUpperCase()} - MOST WORK DONE FIRST`));
+  const timeline = el('div', 'charts');
+  for (const chart of timelineCharts(rows, scope.velocity, scope.workBySprint, scope.unit, Math.max(0, first - 1))) timeline.appendChild(chart);
+  view.appendChild(timeline);
   view.appendChild(prLegend());
   view.appendChild(personTable(rows, scope.unit, { activity: true, teamsOf, from: Math.max(0, first - 1) }));
 
   const note = el('p', 'note');
   note.innerHTML =
     `<b>How this is worked out.</b> Everything here covers every repo and work item project in the config, ` +
-    `not one team. <b>Work done</b> counts completed PRs plus closed stories, bugs and tasks. ` +
+    `not one team. <b>Work done</b> counts each finished piece once: closed stories and bugs, tasks with no story above them, ` +
+    `and completed PRs no work item links to - so a story with four tasks and a PR is one piece, not six. ` +
+    `A finished story or bug goes to whoever had it when it first went In Progress (else its PR's author), not whoever closed it. ` +
     `<b>First</b> and <b>last active</b> are the first and last time someone opened or closed a PR, closed a work item, ` +
     `or showed up on the Activity tab; Snoop's history starts ${longDay(toDate(STATS.from))}, ` +
     `so a <span class="flag">*</span> means they were already active then. <b>Days active</b> is the span between the two. ` +
-    `Because newcomers and old hands have had very different amounts of time, the last two columns even it out: ` +
-    `<b>pace</b> is work done per ${STATS.sprintDays}-day sprint while they were active, and <b>share while active</b> ` +
-    `is their slice of all the work anyone on the roster finished between their first and last active days. ` +
-    `Velocity likewise only averages the sprints since each person's first activity. Only stories count towards points. ` +
+    `Each heading says what its figure is: a <b>total</b> since then, a <b>median</b> or an <b>average</b>. ` +
+    `Velocity is the average over the sprints since each person's first activity, so newcomers aren't averaged over months they weren't here. ` +
+    `Only stories count towards points. What's still open is on each team's tab. ` +
+    `These figures describe what happened, not how good anyone is: work is shared, stories differ in size, ` +
+    `and a few sprints are a small sample. ` +
+    `<b>Cycle time</b> is from a story or bug first going In Progress to closing it, and <b>lead time</b> from its creation to closing, ` +
+    `for the ones credited to each person. ` +
     `<b>Time to merge</b> is from opening a PR to completing it, by author; <b>active to PR</b> is from a story or bug first entering ` +
     `an In Progress state (${activeNames()}) to its first linked PR being opened, by the PR's author. ` +
-    `Both show the median; hover for the average, 85th percentile and how many were timed. Both leave weekends out. ` +
+    `Both show the median; hover for the average, 85th percentile and how many were timed. Both leave weekends and holidays out. ` +
     `<b>Comments / PR</b> is the median number of comments on the PRs each person completed. ` +
     `Use <b>Columns</b> above a table to hide the ones you don't need; the choice is remembered in this browser.`;
   view.appendChild(note);
 }
 
 function renderStats() {
-  renderTeams();
-  renderPeople();
+  // A drawing error shouldn't leave the old figures up looking current: say so.
+  for (const [id, draw] of [['teamsView', renderTeams], ['peopleView', renderPeople]]) {
+    try { draw(); }
+    catch (e) {
+      console.error(e);
+      const view = document.getElementById(id);
+      view.innerHTML = '';
+      view.appendChild(el('div', 'empty-state', `Couldn't draw this view: ${e.message}`));
+    }
+  }
+}
+
+/* ---------- forecast window ----------
+   Which sprints the forecast learns from: those that started on or after a
+   date - a preset (past 3, 6 or 12 months, or everything loaded) or one picked
+   on the calendar. Remembered in this browser, so a refresh keeps it. Without a
+   saved choice it starts from stats.velocitySprints, as a date. */
+const FORECAST_KEY = 'snoop.forecastFrom';
+const FORECAST_PRESETS = [
+  { key: '3m',  label: 'Past 3 months',  months: 3 },
+  { key: '6m',  label: 'Past 6 months',  months: 6 },
+  { key: '12m', label: 'Past 12 months', months: 12 },
+  { key: 'all', label: 'All loaded history', months: null }
+];
+const monthsBefore = (date, months) => {
+  const d = new Date(date.getTime());
+  d.setUTCMonth(d.getUTCMonth() - months);
+  return d;
+};
+const isoDay = d => d.toISOString().slice(0, 10);
+
+function forecastSince(choice) {
+  if (choice.key === 'custom') return choice.date ? toDate(choice.date) : null;
+  const preset = FORECAST_PRESETS.find(p => p.key === choice.key);
+  return preset && preset.months ? monthsBefore(TODAY, preset.months) : null;
+}
+
+function initialForecastChoice() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(FORECAST_KEY) || 'null');
+    if (saved && (FORECAST_PRESETS.some(p => p.key === saved.key) || (saved.key === 'custom' && saved.date))) return saved;
+  } catch (e) { /* no storage, or nothing usable in it */ }
+  // stats.velocitySprints, as a date - or the preset it lands near.
+  const n = STATS.velocitySprints > 0 ? STATS.velocitySprints : 6;
+  const date = new Date(TODAY.getTime() - n * STATS.sprintDays * DAY_MS);
+  const near = FORECAST_PRESETS.find(p => p.months && Math.abs(monthsBefore(TODAY, p.months) - date) < 15 * DAY_MS);
+  return near ? { key: near.key } : { key: 'custom', date: isoDay(date) };
 }
 
 function renderVelocityWindow() {
   const box = document.getElementById('velocityWindow');
   if (!STATS) return;
-  const choices = [...new Set([3, 6, STATS.velocitySprints])].filter(n => n > 0).sort((a, b) => a - b);
-  for (const n of [...choices, 0]) {
-    const label = el('label', 'opt');
+  box.innerHTML = '';
+  const choice = teamState.forecastFrom || initialForecastChoice();
+  teamState.forecastFrom = choice;
+  teamState.since = forecastSince(choice);
+
+  const from = toDate(STATS.from);
+  const choose = next => {
+    teamState.forecastFrom = next;
+    teamState.since = forecastSince(next);
+    try { localStorage.setItem(FORECAST_KEY, JSON.stringify(next)); } catch (e) { /* not remembered, still applied */ }
+    renderVelocityWindow();
+    renderStats();
+  };
+
+  for (const preset of FORECAST_PRESETS) {
+    // A preset reaching back past what was loaded would quietly mean "all of it".
+    const beyond = preset.months && monthsBefore(TODAY, preset.months) < from;
+    const label = el('label', 'opt' + (beyond ? ' disabled' : ''));
     const input = document.createElement('input');
     input.type = 'radio';
-    input.name = 'velocityWindow';
-    input.checked = n === teamState.velocitySprints;
-    input.addEventListener('change', () => { teamState.velocitySprints = n; renderStats(); });
+    input.name = 'forecastFrom';
+    input.disabled = !!beyond;
+    input.checked = choice.key === preset.key;
+    input.addEventListener('change', () => choose({ key: preset.key }));
     label.appendChild(input);
-    label.appendChild(document.createTextNode(n ? `Last ${n} sprints` : 'Every sprint since work began'));
+    label.appendChild(document.createTextNode(preset.label));
+    if (beyond) label.dataset.tip = `Only ${longDay(from)} onwards is loaded. Raise stats.monthsBack to look further back.`;
     box.appendChild(label);
   }
+
+  const custom = el('label', 'opt');
+  const radio = document.createElement('input');
+  radio.type = 'radio';
+  radio.name = 'forecastFrom';
+  radio.checked = choice.key === 'custom';
+  const picker = document.createElement('input');
+  picker.type = 'date';
+  picker.className = 'datepick';
+  picker.min = STATS.from;
+  picker.max = STATS.to;
+  picker.value = choice.key === 'custom' && choice.date ? choice.date
+    : isoDay(teamState.since && teamState.since > from ? teamState.since : from);
+  radio.addEventListener('change', () => choose({ key: 'custom', date: picker.value }));
+  picker.addEventListener('change', () => { if (picker.value) choose({ key: 'custom', date: picker.value }); });
+  custom.appendChild(radio);
+  custom.appendChild(document.createTextNode('From'));
+  custom.appendChild(picker);
+  box.appendChild(custom);
+
+  box.appendChild(el('div', 'meta',
+    `Averages the complete sprints that started ${teamState.since ? 'on or after ' + longDay(teamState.since) : 'since ' + longDay(from)}.`));
 }
 /* ---------- tabs and tooltip ---------- */
 

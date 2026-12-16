@@ -451,23 +451,23 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
     let prs: Vec<Value> = raw
         .prs
         .iter()
-        .filter_map(|(repo, pr)| {
+        .map(|(repo, pr)| {
+            // Off-roster authors stay in, as -1: their PRs still count in the
+            // team's totals, just not in anyone's row.
             let person = resolver.find(str_at(pr, &["createdBy", "displayName"]), str_at(pr, &["createdBy", "uniqueName"]));
-            if person < 0 {
-                return None;
-            }
             let mut status = str_at(pr, &["status"]);
             if status == "active" && pr["isDraft"].as_bool() == Some(true) {
                 status = "draft";
             }
             let day = |key: &str| local(&pr[key]).map(|d| d.date_naive().format("%Y-%m-%d").to_string()).unwrap_or_default();
-            Some(json!({
+            json!({
+                "id": pr["pullRequestId"].as_i64(),
                 "p": person, "r": repo, "s": status, "c": day("creationDate"), "x": day("closedDate"),
                 // To the minute, for time to merge.
                 "ct": stamp(&pr["creationDate"]), "xt": stamp(&pr["closedDate"]),
                 // Comments, for completed PRs: [all, from reviewers].
                 "cm": pr["pullRequestId"].as_i64().and_then(|id| raw.comments.get(&id)).map(|(all, rev)| json!([all, rev])),
-            }))
+            })
         })
         .collect();
 
@@ -524,6 +524,11 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
                     }),
                 // Linked PRs, found or not: none at all means the team doesn't link them.
                 "lpn": item.pull_requests.len(),
+                // Their ids: a PR linked to an item is the same work, not more of it,
+                // and a PR in a team's repos ties the item to that team.
+                "lk": item.pull_requests,
+                // Created, to the minute: for lead time, and how the scope has grown.
+                "cr": stamp(&f["System.CreatedDate"]),
             })
         })
         .collect();
@@ -571,6 +576,7 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
         "hoursPerDay": st.hours_per_dev_day,
         "stateOrder": st.state_order,
         "handedOffStates": st.handed_off_states,
+        "holidays": st.holidays,
         "teams": teams,
         "prs": prs,
         "items": items,

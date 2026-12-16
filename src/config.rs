@@ -134,6 +134,8 @@ pub struct StatsConfig {
     /// States where the work has left the developers - Test, with QA, say.
     /// Not counted as work left, and not done until it closes.
     pub handed_off_states: Vec<String>,
+    /// Days off (YYYY-MM-DD), left out of working days like weekends.
+    pub holidays: Vec<String>,
 }
 
 impl Default for StatsConfig {
@@ -152,6 +154,7 @@ impl Default for StatsConfig {
                 "Done", "Closed", "Completed",
             ]),
             handed_off_states: names(&["Test", "Testing", "QA", "In QA", "Resolved"]),
+            holidays: vec![],
         }
     }
 }
