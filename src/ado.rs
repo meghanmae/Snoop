@@ -45,7 +45,22 @@ pub struct Ado {
     gate: Arc<Semaphore>,
     /// Completed requests, for the progress readout.
     pub done: Arc<AtomicUsize>,
+    /// Requests and time per step of the refresh, for the log.
+    steps: Arc<Mutex<Vec<Step>>>,
+    /// The step this client's requests count towards.
+    step: Option<usize>,
 }
+
+struct Step {
+    name: &'static str,
+    started: Instant,
+    last: Option<Instant>,
+    requests: usize,
+}
+
+/// One step's share of a refresh: (name, seconds from its start to its last
+/// answer, requests).
+pub type StepReport = (&'static str, f64, usize);
 
 impl Ado {
     pub async fn connect(max_in_flight: usize, done: Arc<AtomicUsize>) -> Result<Self> {
@@ -54,7 +69,43 @@ impl Ado {
             .timeout(Duration::from_secs(90))
             .gzip(true)
             .build()?;
-        Ok(Self { http, auth, gate: Arc::new(Semaphore::new(max_in_flight.max(1))), done })
+        Ok(Self { http, auth, gate: Arc::new(Semaphore::new(max_in_flight.max(1))), done, steps: Arc::default(), step: None })
+    }
+
+    /// A client that never signs in, for tests that mustn't reach ADO.
+    #[cfg(test)]
+    pub fn offline() -> Ado {
+        Ado {
+            http: reqwest::Client::new(),
+            auth: String::new(),
+            gate: Arc::new(Semaphore::new(1)),
+            done: Arc::default(),
+            steps: Arc::default(),
+            step: None,
+        }
+    }
+
+    /// The same client, its requests counted under a step of the refresh. The
+    /// same name again carries on the same step.
+    pub fn step(&self, name: &'static str) -> Ado {
+        let mut steps = self.steps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = steps.iter().position(|s| s.name == name).unwrap_or_else(|| {
+            steps.push(Step { name, started: Instant::now(), last: None, requests: 0 });
+            steps.len() - 1
+        });
+        Ado { step: Some(index), ..self.clone() }
+    }
+
+    /// Every step so far, slowest first. Steps run side by side, so the times
+    /// overlap.
+    pub fn step_report(&self) -> Vec<StepReport> {
+        let steps = self.steps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<StepReport> = steps
+            .iter()
+            .map(|s| (s.name, s.last.map_or(0.0, |l| (l - s.started).as_secs_f64()), s.requests))
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        out
     }
 
     pub async fn get(&self, url: &str) -> Result<Value> {
@@ -97,6 +148,11 @@ impl Ado {
             }
             if status.is_success() {
                 self.done.fetch_add(1, Ordering::Relaxed);
+                if let Some(index) = self.step {
+                    let mut steps = self.steps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    steps[index].requests += 1;
+                    steps[index].last = Some(Instant::now());
+                }
                 return response.json::<Value>().await.with_context(|| format!("{method} {url}: bad JSON"));
             }
             if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < ATTEMPTS {

@@ -28,6 +28,21 @@ from Azure DevOps), and save. After that it opens straight to the dashboard.
 
 - **Refresh** in the sidebar fetches again. Requests run side by side, so a
   refresh takes seconds rather than minutes.
+- **Each refresh reuses what it can from the last**, from `snoop.cache.json`
+  beside the config:
+  - Work item history, unless the item has changed since (its revision number
+    says), so after the first run only changed stories are fetched again.
+  - Comment counts on PRs that completed more than a week ago.
+  - Linked PRs from other repos, once they've closed.
+  - The last run's dashboard, shown at once when Snoop starts while the new
+    refresh runs; *Updated* in the sidebar gives the day when it isn't today.
+
+  Deleting the file only costs the next refresh some time. It holds names and
+  work item history, so it's in `.gitignore`.
+- **The console log ends with where the time went**: each step of the refresh,
+  how long it took and how many requests it made, and how much came from the
+  cache. If one step dominates, `maxConcurrentRequests` (default 12) is worth
+  raising to 24 or so; Snoop already slows down when Azure DevOps asks it to.
 - **Settings** (under Refresh) edits everything in `snoop.config.json` - teams,
   people, aliases, forecast options. Saving refreshes.
   - **Import config...** fills the page from a config file (nothing is saved
@@ -231,6 +246,10 @@ The Teams tab looks back much further than `daysBack`, set under `stats`:
 | `handedOffStates` | States where the developers are finished but the work isn't done, such as Test with QA (default Test, Testing, QA, In QA, Resolved). Stories in these states don't count as open work; instead the finish date adds the team's median wait in them. |
 | `holidays` | Days off, as `"2026-12-25"`. Left out of working days like weekends, in timings and forecasts. |
 
+Each card shows its figure and a sentence or two; hover it for the detail.
+Under each page, **How these figures are worked out** opens a one-line summary
+of each.
+
 Each team gets its own tab (with an **Overview** tab comparing them all when
 there's more than one). For each team it shows:
 
@@ -244,9 +263,10 @@ there's more than one). For each team it shows:
 - **Open work**: points on the stories still with the developers, split into not
   started (New, To Do, Approved...) and in development (Committed, In Progress,
   PR Review...). Stories in a `handedOffStates` state, such as Test, and done or
-  removed ones are left out; the tile says how many are with QA. State categories
-  come from ADO, so Closed, Done, Cut etc. all work. Unpointed stories count at
-  the team's average story size.
+  removed ones are left out. State categories come from ADO, so Closed, Done,
+  Cut etc. all work. The card shows points with the story count beside them,
+  even when the forecast counts stories; unpointed stories count at the
+  average story size.
 - **Likely finish**: a Monte Carlo forecast. It replays the recent sprints'
   velocities at random, thousands of times, until the open work is done; half the
   runs finish by the date shown (**50% likely**), and 85% by the later one. That is
@@ -292,14 +312,23 @@ there's more than one). For each team it shows:
   completed in the window, with the reviewers' share (everyone but the PR's
   author) alongside. Azure DevOps' own notes, such as votes and pushes, aren't
   counted.
-- **Charts**: velocity per sprint and a burn-up with the forecast running forward
-  (the 50% line inside the 15–85% range) and the scope as it grew over time, both starting the sprint before the team first closed a story; and stories
-  and bugs broken down by state in workflow order - a bar for all of them, then
-  one each for stories and bugs; tasks are left out, as steps of a story (New, To Do, Approved,
-  Committed, In Progress, PR Review, Test, Done... whatever your process uses)
-  with the share in each. Click a segment, or a count, to open
-  exactly those items as a query in Azure DevOps. The link carries the item ids,
-  so a segment of more than ~700 items opens the newest ones that fit.
+- **Charts**, across the full width of the page:
+  - **Velocity per sprint, by person**, beside the **burn-up**. Each column is a
+    sprint's velocity split by who did the work, with the team's average across
+    the sprints the forecast uses; **Work done** switches it to finished pieces
+    of work. Seven people get a colour, and the rest are grouped as **Everyone
+    else**, named under the chart and in each column's tooltip: people outside
+    the team, people not on the roster (often a missing alias), or work nobody
+    could be credited with. The burn-up has the forecast running forward (the
+    50% line inside the 15–85% range) and the scope as it grew. Both start the
+    sprint before the team first closed a story.
+  - **Each person over time**: a row per person and a cell per sprint, darker
+    for more work.
+  - **Stories and bugs by state**, in workflow order: a bar for all of them,
+    then one each for stories and bugs, with the share in each state (whatever
+    your process uses). Tasks are left out, as steps of a story. Click a
+    segment, or a count, to open exactly those items as a query in Azure DevOps. The link carries the item ids,
+    so a segment of more than ~700 items opens the newest ones that fit.
 - **Per member**, most work done first: work done (each finished piece once:
   closed stories and bugs, tasks with no story above them, and completed PRs no
   work item links to - a story with four tasks and a PR is one piece, not six), PRs split into completed / abandoned / active / draft,
@@ -509,7 +538,8 @@ The banner at the top tells you if Snoop ignored your roster, and why.
 | `snoop.config.example.json` | a blank config to copy from |
 | `template.html` | the dashboard's markup, CSS and JS |
 | `snoop.html` | the generated dashboard (overwritten each run) |
+| `snoop.cache.json` | what the next refresh can reuse (snoop.exe only; safe to delete) |
 
-`snoop.config.json` and `snoop.html` are both in `.gitignore`. They hold your org,
+`snoop.config.json`, `snoop.cache.json` and `snoop.html` are all in `.gitignore`. They hold your org,
 your roster and — in the dashboard — real commit messages and PR comments, none of
 which belongs in a shared repo.

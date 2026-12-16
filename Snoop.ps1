@@ -913,6 +913,23 @@ function Find-PersonId {
     return $resolved
 }
 
+$Outsiders   = [System.Collections.Generic.List[string]]::new()
+$OutsiderIds = @{}
+function Find-StatsPersonId {
+    <# Find-PersonId, but someone not on the roster gets an id of their own:
+       -2, -3 and so on, their names in $Outsiders, so the page can say who did
+       work it can't put on anyone's row. -1 is still nobody at all. #>
+    param([string] $Name, [string] $Email)
+    $id = Find-PersonId -Name $Name -Email $Email
+    if ($id -ge 0 -or (-not $Name -and -not $Email)) { return $id }
+    $key = if ($Email) { $Email.ToLower() } else { $Name.ToLower() }
+    if (-not $OutsiderIds.ContainsKey($key)) {
+        $OutsiderIds[$key] = -2 - $Outsiders.Count
+        $Outsiders.Add($(if ($Name) { $Name } else { $Email }))
+    }
+    return $OutsiderIds[$key]
+}
+
 # The teams were read with the rest of the config, near the top.
 if ($Teams.Count -eq 0) {
     $Teams += [pscustomobject]@{
@@ -951,7 +968,7 @@ if (-not $SkipTeamStats) {
         $pr     = $entry.Pr
         # Off-roster authors stay in, as -1: their PRs still count in the team's
         # totals, just not in anyone's row.
-        $person = Find-PersonId -Name $pr.createdBy.displayName -Email $pr.createdBy.uniqueName
+        $person = Find-StatsPersonId -Name $pr.createdBy.displayName -Email $pr.createdBy.uniqueName
         $status = $pr.status
         if ($status -eq 'active' -and $pr.isDraft) { $status = 'draft' }
         $closed = ConvertTo-Local $pr.closedDate
@@ -1090,7 +1107,7 @@ if (-not $SkipTeamStats) {
                 if ($kind -ne 'story') { $points = $null }
 
                 $assigned = $f.'System.AssignedTo'
-                $person   = if ($assigned) { Find-PersonId -Name $assigned.displayName -Email $assigned.uniqueName } else { -1 }
+                $person   = if ($assigned) { Find-StatsPersonId -Name $assigned.displayName -Email $assigned.uniqueName } else { -1 }
 
                 # State history, for how long work takes to reach review: each state
                 # entered, when, and who had it then. Tasks don't go through review,
@@ -1109,7 +1126,7 @@ if (-not $SkipTeamStats) {
                             $stamp = $changes.PSObject.Properties['System.ChangedDate']
                             $at = if ($stamp) { ConvertTo-Local $stamp.Value.newValue } else { ConvertTo-Local $update.revisedDate }
                             if (-not $at -or $at.Year -ge 9000) { continue }   # ADO's year-9999 sentinel
-                            $whoId = if ($who) { Find-PersonId -Name $who.displayName -Email $who.uniqueName } else { -1 }
+                            $whoId = if ($who) { Find-StatsPersonId -Name $who.displayName -Email $who.uniqueName } else { -1 }
                             , @($stateChange.Value.newValue, $at.ToString("yyyy-MM-dd'T'HH:mm"), $whoId)
                         })
                         if ($history.Count -eq 0) { $history = $null }
@@ -1135,7 +1152,7 @@ if (-not $SkipTeamStats) {
                         if (-not $linkedPr) { continue }
                         $opened = ConvertTo-Local $linkedPr.creationDate
                         if (-not $firstPr -or $opened -lt $firstPr.Opened) {
-                            $firstPr = @{ Opened = $opened; Author = Find-PersonId -Name $linkedPr.createdBy.displayName -Email $linkedPr.createdBy.uniqueName }
+                            $firstPr = @{ Opened = $opened; Author = Find-StatsPersonId -Name $linkedPr.createdBy.displayName -Email $linkedPr.createdBy.uniqueName }
                         }
                     }
                 }
@@ -1205,6 +1222,7 @@ if (-not $SkipTeamStats) {
         # For links that open a set of items as a query in Azure DevOps.
         wiOrg           = $WorkItemOrg
         wiProjects      = @($WorkItemProjects)
+        outsiders       = @($Outsiders)
     }
 
     Write-Host "Team stats: $($prRecords.Count) PRs, $($itemRecords.Count) stories/bugs/tasks across $($Teams.Count) team(s)" -ForegroundColor DarkGray

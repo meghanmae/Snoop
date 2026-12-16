@@ -6,6 +6,7 @@
 //! Close the console window to stop it.
 
 mod ado;
+mod cache;
 mod collect;
 mod config;
 mod identity;
@@ -150,9 +151,16 @@ async fn run_refresh(app: &App) -> Result<String> {
         bail!("Snoop needs {missing} before it can fetch anything. Open Settings to fill it in.");
     }
     let client = ado::Ado::connect(settings.config.max_concurrent_requests, Arc::clone(&app.requests)).await?;
-    let payload = collect::refresh(&client, &settings).await?;
+    let store = cache::Store::open(cache::path_for(&app.config_path));
+    let payload = collect::refresh(&client, &settings, &store).await?;
+    store.save(&settings.config.organization, &settings.config.project, &payload);
     let generated = payload["meta"]["run"].to_string();
+    show(app, &payload).await?;
+    Ok(generated)
+}
 
+/// Bakes a payload into the dashboard and the settings page's suggestions.
+async fn show(app: &App, payload: &Value) -> Result<()> {
     let mut names = BTreeSet::new();
     for list in ["people", "unmatched"] {
         for entry in payload[list].as_array().into_iter().flatten() {
@@ -171,9 +179,9 @@ async fn run_refresh(app: &App) -> Result<String> {
 
     // Keep a stray "</script>" inside a commit message from ending the script
     // block. "<" is a valid escape inside a JSON string.
-    let json = serde_json::to_string(&payload)?.replace('<', "\\u003c");
+    let json = serde_json::to_string(payload)?.replace('<', "\\u003c");
     *app.page.write().await = Some(TEMPLATE.replace("__SNOOP_DATA__", &json));
-    Ok(generated)
+    Ok(())
 }
 
 // --- pages ----------------------------------------------------------------------
@@ -423,6 +431,14 @@ async fn run() -> Result<()> {
         println!("Finish setting up in the browser.");
         format!("{url}settings")
     } else {
+        // Last time's dashboard, up at once while this run's refresh fetches.
+        if let Ok(c) = config::read(&config_path) {
+            if let Some(payload) = cache::last_payload(&cache::path_for(&config_path), &c.organization, &c.project) {
+                if show(&app, &payload).await.is_ok() {
+                    println!("Showing the last refresh's data until this one finishes.");
+                }
+            }
+        }
         app.refresh();
         url.clone()
     };

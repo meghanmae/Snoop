@@ -11,6 +11,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::ado::{Ado, escape, str_at, values};
+use crate::cache::Store;
 use crate::config::Settings;
 use crate::identity::{self, Identity, Resolver};
 use crate::stats;
@@ -62,7 +63,7 @@ fn api_base(org: &str, project: &str) -> String {
     format!("https://dev.azure.com/{org}/{}/_apis", escape(project))
 }
 
-pub async fn refresh(ado: &Ado, s: &Settings) -> Result<Value> {
+pub async fn refresh(ado: &Ado, s: &Settings, cache: &Store) -> Result<Value> {
     let started = Instant::now();
     let c = &s.config;
     let today = Local::now().date_naive();
@@ -72,8 +73,13 @@ pub async fn refresh(ado: &Ado, s: &Settings) -> Result<Value> {
     println!("Window:  {} .. {}  ({} days)", w.from.format("%a %d %b"), w.today.format("%a %d %b"), c.days_back);
 
     // Everything is independent until identities are resolved, so fetch it all at once.
-    let (commits, prs, tickets, stats_raw) =
-        tokio::join!(all_commits(ado, s, w), pr_activity(ado, s, w), ticket_events(ado, s, w), stats::fetch(ado, s, today));
+    let (commit_ado, pr_ado, ticket_ado) = (ado.step("Commits"), ado.step("PR activity"), ado.step("Work item activity"));
+    let (commits, prs, tickets, stats_raw) = tokio::join!(
+        all_commits(&commit_ado, s, w),
+        pr_activity(&pr_ado, s, w),
+        ticket_events(&ticket_ado, s, w, cache),
+        stats::fetch(ado, s, today, cache)
+    );
     let mut events = commits?;
     events.extend(prs?);
     events.extend(tickets);
@@ -206,7 +212,24 @@ pub async fn refresh(ado: &Ado, s: &Settings) -> Result<Value> {
         ado.done.load(std::sync::atomic::Ordering::Relaxed),
         started.elapsed().as_secs_f64()
     );
+    report_steps(ado, cache);
     Ok(payload)
+}
+
+/// Where the time went, for working out what to speed up next.
+fn report_steps(ado: &Ado, cache: &Store) {
+    use std::sync::atomic::Ordering::Relaxed;
+    println!("Steps (side by side, so the times overlap):");
+    for (name, seconds, requests) in ado.step_report() {
+        println!("  {name:<24} {seconds:>6.1}s  {requests:>5} requests");
+    }
+    println!(
+        "Cache: {} work item histories reused, {} fetched; {} PR comment counts and {} linked PRs reused",
+        cache.history_reused.load(Relaxed),
+        cache.history_fetched.load(Relaxed),
+        cache.comments_reused.load(Relaxed),
+        cache.linked_reused.load(Relaxed),
+    );
 }
 
 // --- commits and merge commits ----------------------------------------------
@@ -504,7 +527,24 @@ pub async fn wiql_ids(ado: &Ado, base: &str, query: &str) -> Result<Vec<i64>> {
     Ok(result["workItems"].as_array().map(|a| a.iter().filter_map(|w| w["id"].as_i64()).collect()).unwrap_or_default())
 }
 
-async fn ticket_events(ado: &Ado, s: &Settings, w: Window) -> Vec<Event> {
+/// Each work item's current revision, so a history whose revision hasn't
+/// moved can come from the cache. Missing on a failed batch: those are fetched.
+pub async fn revisions(ado: &Ado, base: &str, ids: &[i64]) -> HashMap<i64, i64> {
+    let batches = join_all(ids.chunks(200).map(|chunk| {
+        let url = format!("{base}/wit/workitemsbatch?api-version=7.1");
+        let body = json!({ "ids": chunk, "fields": ["System.Id", "System.Rev"], "errorPolicy": "omit" });
+        async move { ado.post(&url, &body).await }
+    }))
+    .await;
+    batches
+        .into_iter()
+        .filter_map(Result::ok)
+        .flat_map(values)
+        .filter_map(|item| Some((item["id"].as_i64()?, item["rev"].as_i64()?)))
+        .collect()
+}
+
+async fn ticket_events(ado: &Ado, s: &Settings, w: Window, cache: &Store) -> Vec<Event> {
     let c = &s.config;
     let mut events = vec![];
     for project in &s.work_item_projects {
@@ -525,16 +565,18 @@ async fn ticket_events(ado: &Ado, s: &Settings, w: Window) -> Vec<Event> {
             }
         };
 
+        let revs = revisions(ado, &base, &ids).await;
         let updates = join_all(ids.iter().map(|id| {
-            let url = format!("{base}/wit/workitems/{id}/updates?api-version=7.1");
-            async move { ado.get(&url).await }
+            let url = format!("{base}/wit/workitems/{id}/updates");
+            let rev = revs.get(id).copied();
+            async move { cache.updates(ado, &url, rev).await }
         }))
         .await;
 
         let before = events.len();
         for (id, result) in ids.iter().zip(updates) {
             let Ok(updates) = result else { continue };
-            for update in values(updates) {
+            for update in updates.iter() {
                 if !update["revisedBy"].is_object() {
                     continue;
                 }

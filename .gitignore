@@ -6,5 +6,9 @@ snoop.config.json
 *.config.json
 !snoop.config.example.json
 
+# What a refresh reuses from the last - work item history, names, the last data
+*.cache.json
+*.cache.json.partial
+
 # Rust build output
 /target

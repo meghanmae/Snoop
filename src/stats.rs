@@ -11,6 +11,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::ado::{Ado, escape, str_at, values};
+use crate::cache::Store;
 use crate::collect::{area_clause, local, pr_pages, quote, wiql_ids};
 use crate::config::Settings;
 use crate::identity::Resolver;
@@ -39,6 +40,8 @@ struct Transition {
 
 struct Item {
     id: i64,
+    /// ADO's revision number: unchanged, so is the history.
+    rev: Option<i64>,
     /// Index into Settings.work_item_projects.
     project: usize,
     /// Every state change, oldest first. Only fetched for stories and bugs
@@ -114,7 +117,7 @@ fn fallback_category(state: &str) -> &'static str {
     }
 }
 
-pub async fn fetch(ado: &Ado, s: &Settings, today: NaiveDate) -> Result<Raw> {
+pub async fn fetch(ado: &Ado, s: &Settings, today: NaiveDate, cache: &Store) -> Result<Raw> {
     let c = &s.config;
     let from = today.checked_sub_months(Months::new(c.stats.months_back)).unwrap_or(today);
     let from_iso = Local
@@ -123,9 +126,14 @@ pub async fn fetch(ado: &Ado, s: &Settings, today: NaiveDate) -> Result<Raw> {
         .map(|d| d.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_default();
 
-    let (prs, items) = tokio::join!(fetch_prs(ado, s, &from_iso), fetch_items(ado, s, from));
+    let pr_ado = ado.step("Stats: PRs");
+    let (prs, items) = tokio::join!(fetch_prs(&pr_ado, s, &from_iso), fetch_items(ado, s, from, cache));
     let (items, states) = items?;
-    let (linked, comments) = tokio::join!(fetch_linked_prs(ado, s, &prs, &items), fetch_pr_comments(ado, s, &prs, from));
+    let (linked_ado, comment_ado) = (ado.step("Stats: linked PRs"), ado.step("Stats: PR comments"));
+    let (linked, comments) = tokio::join!(
+        fetch_linked_prs(&linked_ado, s, &prs, &items, cache),
+        fetch_pr_comments(&comment_ado, s, &prs, from, today, cache)
+    );
     let raw = Raw { from, today, prs, items, states, linked, comments };
     println!("Team stats since {from}: {} PRs, {} stories/bugs/tasks", raw.prs.len(), raw.items.len());
     Ok(raw)
@@ -150,7 +158,14 @@ fn count_comments(threads: &[Value], author: &str) -> (usize, usize) {
 }
 
 /// Comment counts for every PR completed inside the window, by PR id.
-async fn fetch_pr_comments(ado: &Ado, s: &Settings, prs: &[(String, Value)], from: NaiveDate) -> HashMap<i64, (usize, usize)> {
+async fn fetch_pr_comments(
+    ado: &Ado,
+    s: &Settings,
+    prs: &[(String, Value)],
+    from: NaiveDate,
+    today: NaiveDate,
+    cache: &Store,
+) -> HashMap<i64, (usize, usize)> {
     let base = format!("https://dev.azure.com/{}/{}/_apis", s.config.organization, escape(&s.config.project));
     let done: Vec<&(String, Value)> = prs
         .iter()
@@ -158,15 +173,26 @@ async fn fetch_pr_comments(ado: &Ado, s: &Settings, prs: &[(String, Value)], fro
         .collect();
     let results = join_all(done.iter().map(|(repo, pr)| {
         let id = pr["pullRequestId"].as_i64().unwrap_or(0);
-        let url = format!("{base}/git/repositories/{}/pullRequests/{id}/threads?api-version=7.1", escape(repo));
-        async move { (id, ado.get(&url).await) }
+        let url = format!("{base}/git/repositories/{}/pullRequests/{id}", escape(repo));
+        let closed = local(&pr["closedDate"]).map(|d| d.date_naive());
+        async move {
+            if let Some(counts) = cache.comments(&url, closed, today) {
+                return (id, Ok(counts));
+            }
+            let result = ado.get(&format!("{url}/threads?api-version=7.1")).await;
+            let counts = result.map(|threads| count_comments(&values(threads), str_at(pr, &["createdBy", "uniqueName"])));
+            if let Ok(counts) = counts {
+                cache.keep_comments(&url, counts);
+            }
+            (id, counts)
+        }
     }))
     .await;
     let mut out = HashMap::new();
-    for ((_, pr), (id, result)) in done.iter().zip(results) {
+    for (id, result) in results {
         match result {
-            Ok(threads) => {
-                out.insert(id, count_comments(&values(threads), str_at(pr, &["createdBy", "uniqueName"])));
+            Ok(counts) => {
+                out.insert(id, counts);
             }
             Err(err) => println!("WARNING: comments on PR {id} - {err:#}"),
         }
@@ -188,7 +214,7 @@ fn linked_pr_id(url: &str) -> Option<i64> {
 
 /// PRs linked to a timed story or bug but opened in a repo Snoop doesn't
 /// watch - another team's, say - fetched one by one so the link still counts.
-async fn fetch_linked_prs(ado: &Ado, s: &Settings, prs: &[(String, Value)], items: &[Item]) -> HashMap<i64, Value> {
+async fn fetch_linked_prs(ado: &Ado, s: &Settings, prs: &[(String, Value)], items: &[Item], cache: &Store) -> HashMap<i64, Value> {
     let known: HashSet<i64> = prs.iter().filter_map(|(_, pr)| pr["pullRequestId"].as_i64()).collect();
     let mut wanted: Vec<i64> = items
         .iter()
@@ -204,7 +230,17 @@ async fn fetch_linked_prs(ado: &Ado, s: &Settings, prs: &[(String, Value)], item
     let org = &s.config.organization;
     let results = join_all(wanted.iter().map(|id| {
         let url = format!("https://dev.azure.com/{org}/_apis/git/pullrequests/{id}?api-version=7.1");
-        async move { (*id, ado.get(&url).await) }
+        let key = format!("{org}/{id}");
+        async move {
+            if let Some(pr) = cache.linked(&key) {
+                return (*id, Ok(pr));
+            }
+            let result = ado.get(&url).await;
+            if let Ok(pr) = &result {
+                cache.keep_linked(&key, pr);
+            }
+            (*id, result)
+        }
     }))
     .await;
     let mut out = HashMap::new();
@@ -251,8 +287,10 @@ async fn fetch_prs(ado: &Ado, s: &Settings, from_iso: &str) -> Vec<(String, Valu
     lists.into_iter().flatten().collect()
 }
 
-async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate) -> Result<(Vec<Item>, Vec<(String, String)>)> {
+async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate, cache: &Store) -> Result<(Vec<Item>, Vec<(String, String)>)> {
     let c = &s.config;
+    let history_ado = ado.step("Stats: state history");
+    let ado = &ado.step("Stats: work items");
     let types = query_types(&c.stats.story_types);
     let mut state_order: Vec<(String, String)> = vec![];
 
@@ -370,6 +408,7 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate) -> Result<(Vec<It
                     .unwrap_or_default();
                 items.push(Item {
                     id: item["id"].as_i64().unwrap_or(0),
+                    rev: item["rev"].as_i64(),
                     project: project_index,
                     history: vec![],
                     pull_requests,
@@ -389,15 +428,16 @@ async fn fetch_items(ado: &Ado, s: &Settings, from: NaiveDate) -> Result<(Vec<It
             .filter(|&i| items[i].project == project_index && items[i].kind != Kind::Task && items[i].category != "Proposed")
             .collect();
         let histories = join_all(wanted.iter().map(|&i| {
-            let url = format!("{base}/wit/workitems/{}/updates?api-version=7.1", items[i].id);
-            async move { ado.get(&url).await }
+            let url = format!("{base}/wit/workitems/{}/updates", items[i].id);
+            let (ado, rev) = (&history_ado, items[i].rev);
+            async move { cache.updates(ado, &url, rev).await }
         }))
         .await;
         let mut fetched = 0;
         for (&i, result) in wanted.iter().zip(histories) {
             match result {
                 Ok(updates) => {
-                    items[i].history = transitions(&values(updates));
+                    items[i].history = transitions(&updates);
                     fetched += 1;
                 }
                 Err(err) => println!("WARNING: history for #{} - {err:#}", items[i].id),
@@ -436,8 +476,36 @@ fn transitions(updates: &[Value]) -> Vec<Transition> {
     out
 }
 
+/// Roster ids, plus an id of its own for each person not on the roster: -2,
+/// -3 and so on, their names in `names`. The page can then say who did work
+/// it can't put on anyone's row. -1 is still nobody at all.
+struct People<'r, 'a> {
+    resolver: &'r mut Resolver<'a>,
+    names: Vec<String>,
+    ids: HashMap<String, i64>,
+}
+
+impl People<'_, '_> {
+    fn id(&mut self, name: &str, email: &str) -> i64 {
+        if name.is_empty() && email.is_empty() {
+            return -1;
+        }
+        let id = self.resolver.find(name, email);
+        if id >= 0 {
+            return id;
+        }
+        let key = if email.is_empty() { name.to_lowercase() } else { email.to_lowercase() };
+        let next = -2 - self.names.len() as i64;
+        *self.ids.entry(key).or_insert_with(|| {
+            self.names.push(if name.is_empty() { email.to_string() } else { name.to_string() });
+            next
+        })
+    }
+}
+
 pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
     let st = &s.config.stats;
+    let mut people = People { resolver, names: vec![], ids: HashMap::new() };
 
     // Every PR a work item might link to, by id.
     let by_id: HashMap<i64, &Value> = raw
@@ -454,7 +522,7 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
         .map(|(repo, pr)| {
             // Off-roster authors stay in, as -1: their PRs still count in the
             // team's totals, just not in anyone's row.
-            let person = resolver.find(str_at(pr, &["createdBy", "displayName"]), str_at(pr, &["createdBy", "uniqueName"]));
+            let person = people.id(str_at(pr, &["createdBy", "displayName"]), str_at(pr, &["createdBy", "uniqueName"]));
             let mut status = str_at(pr, &["status"]);
             if status == "active" && pr["isDraft"].as_bool() == Some(true) {
                 status = "draft";
@@ -484,7 +552,7 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
             let remaining = if item.kind == Kind::Task { f["Microsoft.VSTS.Scheduling.RemainingWork"].as_f64() } else { None };
             let assigned = &f["System.AssignedTo"];
             let person = if assigned.is_object() {
-                resolver.find(str_at(assigned, &["displayName"]), str_at(assigned, &["uniqueName"]))
+                people.id(str_at(assigned, &["displayName"]), str_at(assigned, &["uniqueName"]))
             } else {
                 -1
             };
@@ -507,7 +575,7 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
                     item.history
                         .iter()
                         .map(|t| {
-                            let who = if t.name.is_empty() && t.email.is_empty() { -1 } else { resolver.find(&t.name, &t.email) };
+                            let who = people.id(&t.name, &t.email);
                             json!([t.state, t.at, who])
                         })
                         .collect::<Vec<_>>()
@@ -520,7 +588,7 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
                     .filter_map(|pr| Some((stamp(&pr["creationDate"])?, *pr)))
                     .min_by(|a, b| a.0.cmp(&b.0))
                     .map(|(at, pr)| {
-                        json!([at, resolver.find(str_at(pr, &["createdBy", "displayName"]), str_at(pr, &["createdBy", "uniqueName"]))])
+                        json!([at, people.id(str_at(pr, &["createdBy", "displayName"]), str_at(pr, &["createdBy", "uniqueName"]))])
                     }),
                 // Linked PRs, found or not: none at all means the team doesn't link them.
                 "lpn": item.pull_requests.len(),
@@ -532,6 +600,9 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
             })
         })
         .collect();
+
+    let outsiders = std::mem::take(&mut people.names);
+    let resolver = people.resolver;
 
     // No teams configured means one team made of everyone on the roster.
     let everyone;
@@ -584,12 +655,29 @@ pub fn build(raw: Raw, s: &Settings, resolver: &mut Resolver<'_>) -> Value {
         // For links that open a set of items as a query in Azure DevOps.
         "wiOrg": s.work_item_org,
         "wiProjects": s.work_item_projects,
+        // Who ids -2, -3... are: people not on the roster, in that order.
+        "outsiders": outsiders,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn people_off_the_roster_keep_ids_of_their_own() {
+        let roster = crate::identity::build_roster(&["Grant, Sam".to_string()]);
+        let (known, aliases) = (HashMap::new(), HashMap::new());
+        let mut resolver = Resolver::new(&known, &roster, &aliases);
+        let mut people = People { resolver: &mut resolver, names: vec![], ids: HashMap::new() };
+        assert_eq!(people.id("Grant, Sam", "sam@contoso.com"), 0);
+        assert_eq!(people.id("", ""), -1);
+        assert_eq!(people.id("Font, Yamil", "yamil@contoso.com"), -2);
+        assert_eq!(people.id("Carvajal, Jon", ""), -3);
+        // The same person again, however their name is written: the same id.
+        assert_eq!(people.id("Yamil Font", "YAMIL@contoso.com"), -2);
+        assert_eq!(people.names, ["Font, Yamil", "Carvajal, Jon"]);
+    }
 
     #[test]
     fn only_stories_count_as_stories() {
@@ -647,5 +735,8 @@ mod tests {
                 ("PR Review", at("2026-08-07T15:00:00Z"), "")
             ]
         );
+        // The cache keeps trimmed updates: they must read the same.
+        let trimmed: Vec<Value> = updates.iter().map(crate::cache::trim).collect();
+        assert_eq!(transitions(&trimmed), t);
     }
 }

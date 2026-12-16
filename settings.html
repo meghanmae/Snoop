@@ -233,10 +233,8 @@
   <section>
     <h2>Teams</h2>
     <p class="lead">
-      A team is a set of repos, and every active team's repos are charted together on the Activity tab.
-      Its backlog is the stories titled with one of its prefixes or under its area paths; with neither,
-      it's whatever the members are assigned. Members default to whoever has PRs in the repos.
-      Switch a team off to leave it out without deleting it.
+      A team is a set of repos, plus a backlog picked by title prefix or area path (else its members' work).
+      Members default to whoever has PRs in the repos.
     </p>
     <div class="notice" id="teamNotice" hidden></div>
     <div id="teams"></div>
@@ -336,12 +334,12 @@
     <div class="field">
       <div class="label">Workflow order</div>
       <div id="stateOrder"></div>
-      <div class="hint">Work item states, first to last, for ordering the state chart. Drop the ones your process doesn't use, add any it does. A state not listed goes with the others at the same stage.</div>
+      <div class="hint">Work item states, first to last, for ordering the state chart. Unlisted states go with others at the same stage.</div>
     </div>
     <div class="field">
       <div class="label">With QA - not counted as work left</div>
       <div id="handedOffStates"></div>
-      <div class="hint">States where the developers are finished but the work isn't done yet, such as Test. Stories here stay out of open work; the finish date adds the team's usual wait in these states instead. Done states are never counted.</div>
+      <div class="hint">States where developers are done but the work isn't, such as Test. They're left out of open work, and the usual wait here is added to the finish date.</div>
     </div>
     <div class="field">
       <div class="label">Holidays</div>
